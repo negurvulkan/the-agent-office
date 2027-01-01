@@ -15,7 +15,8 @@ import {
 } from './base.mjs';
 import { PROVIDERS } from './registry.mjs';
 
-const MAX_SESSIONS = 25;
+const MAX_SESSIONS = 12;
+const CODEX_WRAPPER_RE = /^\s*<(environment_context|permissions instructions|collaboration_mode|skills_instructions|user_instructions|AGENTS\.md)\b/i;
 
 function parseArgsJson(raw) {
   if (raw && typeof raw === 'object') return raw;
@@ -26,6 +27,41 @@ function parseArgsJson(raw) {
   } catch {
     return { raw };
   }
+}
+
+function unescapeJsString(raw) {
+  if (!raw) return '';
+  try {
+    return JSON.parse(`"${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`);
+  } catch {
+    return raw.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\'/g, "'");
+  }
+}
+
+/**
+ * Parse Codex CLI tool calls including `custom_tool_call` (`name: "exec"` with JS snippets
+ * such as `tools.exec_command({cmd:"..."})` or `apply_patch`).
+ */
+export function parseCodexToolCall(rawName, rawArgsOrInput) {
+  if (rawName === 'exec' && typeof rawArgsOrInput === 'string') {
+    const src = rawArgsOrInput.trim();
+    const cmdMatch = /exec_command\s*\(\s*\{[\s\S]*?cmd\s*:\s*(["'`])([\s\S]*?)\1/.exec(src);
+    if (cmdMatch) {
+      const cmd = cmdMatch[2].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim();
+      return ['Bash', { command: cmd }];
+    }
+    const patchMatch = /apply_patch\s*\(\s*\{[\s\S]*?(?:file_path|path)\s*:\s*(["'`])([\s\S]*?)\1/.exec(src);
+    if (patchMatch) {
+      return ['Edit', { file_path: patchMatch[2] }];
+    }
+    const readMatch = /(?:read_file|view_file)\s*\(\s*\{[\s\S]*?(?:file_path|path|Path)\s*:\s*(["'`])([\s\S]*?)\1/.exec(src);
+    if (readMatch) {
+      return ['Read', { file_path: readMatch[2] }];
+    }
+    const singleLine = src.replace(/^text\(await\s+/, '').replace(/\)\s*;?\s*$/, '').replace(/\s+/g, ' ').trim();
+    return ['Bash', { command: cut(singleLine, 140) }];
+  }
+  return canonicalizeTool(rawName, parseArgsJson(rawArgsOrInput));
 }
 
 function extractMessageText(payload) {
@@ -43,6 +79,23 @@ function extractMessageText(payload) {
   return '';
 }
 
+function extractCleanUserPrompt(payload) {
+  const txt = extractMessageText(payload);
+  if (!txt || CODEX_WRAPPER_RE.test(txt)) return '';
+  return txt;
+}
+
+function extractOutputText(output) {
+  if (typeof output === 'string') return output;
+  if (Array.isArray(output)) {
+    return output
+      .map((x) => (typeof x === 'string' ? x : x?.text ?? ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  return output ? JSON.stringify(output) : '';
+}
+
 export function summarizeCodexEntries(entries, fallbackName) {
   let title = '';
   let root = '';
@@ -57,7 +110,7 @@ export function summarizeCodexEntries(entries, fallbackName) {
     if (e?.type === 'session_meta') {
       const p = e.payload ?? e;
       if (p.cwd) root = String(p.cwd);
-      if (p.model || p.model_provider) model = String(p.model || p.model_provider);
+      if (p.model) model = String(p.model);
       if (p.aiTitle || p.title) title = titleFromPrompt(p.aiTitle || p.title, title);
     }
 
@@ -67,11 +120,18 @@ export function summarizeCodexEntries(entries, fallbackName) {
       if (p.model) model = String(p.model);
     }
 
+    if (e?.type === 'token_usage_record') {
+      const p = e.payload ?? e;
+      if (p.model) model = String(p.model);
+    }
+
     if (e?.type === 'event_msg') {
       const p = e.payload ?? e;
-      if (p.type === 'user_message' && !title) {
-        const txt = extractMessageText(p);
-        if (txt) title = titleFromPrompt(txt, title);
+      if (p.type === 'task_started') {
+        status = 'busy';
+      } else if (p.type === 'user_message') {
+        const txt = extractCleanUserPrompt(p);
+        if (txt && !title) title = titleFromPrompt(txt, title);
         status = 'busy';
       } else if (p.type === 'task_complete') {
         status = 'idle';
@@ -84,7 +144,13 @@ export function summarizeCodexEntries(entries, fallbackName) {
 
     if (e?.type === 'response_item') {
       const p = e.payload ?? e;
-      if (p.type === 'function_call' || p.type === 'custom_tool_call') status = 'busy';
+      if (p.type === 'message' && p.role === 'user') {
+        const txt = extractCleanUserPrompt(p);
+        if (txt && !title) title = titleFromPrompt(txt, title);
+        if (txt) status = 'busy';
+      } else if (p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'reasoning') {
+        status = 'busy';
+      }
     }
   }
 
@@ -155,6 +221,7 @@ export class CodexProvider {
           emittedModel: '',
           toolMap: new Map(),
           stepCounter: 0,
+          activeTurnId: '',
         };
         this.sessions.set(item.id, state);
       }
@@ -198,15 +265,18 @@ export class CodexProvider {
     const t = Date.parse(entry?.timestamp ?? '') || Date.now();
     const p = entry?.payload ?? entry;
 
-    if ((entry?.type === 'session_meta' || entry?.type === 'turn_context') && p.model && p.model !== state.emittedModel) {
+    if ((entry?.type === 'session_meta' || entry?.type === 'turn_context' || entry?.type === 'token_usage_record') && p.model && p.model !== state.emittedModel) {
       state.emittedModel = String(p.model);
       events.push({ t, e: 'session.model', d: { model: state.emittedModel } });
-      return;
     }
 
     if (entry?.type === 'event_msg') {
-      if (p.type === 'user_message' && !hookLive) {
-        const text = extractMessageText(p);
+      if (p.type === 'task_started') {
+        state.activeTurnId = p.turn_id || `cx_${t}`;
+        state.status = 'busy';
+        events.push({ t, e: 'session.state', d: { status: 'busy' } });
+      } else if (p.type === 'user_message' && !hookLive) {
+        const text = extractCleanUserPrompt(p);
         if (text) events.push({ t, e: 'prompt.submit', d: trim({ text, origin: { kind: 'composer' } }, 6000) });
       } else if (p.type === 'token_count' && p.info?.total_token_usage) {
         const used = p.info.total_token_usage.input_tokens ?? p.info.total_token_usage.total_tokens;
@@ -229,19 +299,40 @@ export class CodexProvider {
         const cmd = Array.isArray(p.command) ? p.command.join(' ') : (p.command ?? p.reason ?? 'Approval required');
         events.push({ t, e: 'permit', d: { id: p.call_id || `apr_${t}`, tool: 'Bash', what: cut(cmd, 200) } });
       } else if (p.type === 'task_complete' && !hookLive) {
+        state.status = 'idle';
         const answer = p.last_agent_message ? String(p.last_agent_message) : '';
         events.push({ t, e: 'turn.complete', d: trim({ reason: 'answer', answer: cut(answer, 20000), files: [], made: [] }, 20000) });
         events.push({ t: t + 1, e: 'session.state', d: { status: 'idle' } });
       } else if (p.type === 'turn_aborted') {
+        state.status = 'stop';
         events.push({ t, e: 'stop', d: { why: 'interrupt' } });
       }
       return;
     }
 
     if (entry?.type === 'response_item' && !hookLive) {
-      if (p.type === 'function_call' || p.type === 'custom_tool_call') {
-        const rawArgs = parseArgsJson(p.arguments ?? p.input);
-        const [name, input] = canonicalizeTool(p.name, rawArgs);
+      if (p.type === 'message' && p.role === 'user') {
+        const text = extractCleanUserPrompt(p);
+        if (text) {
+          events.push({ t, e: 'prompt.submit', d: trim({ text, origin: { kind: 'composer' } }, 6000) });
+          const turnId = `cx_${++state.stepCounter}`;
+          events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
+          events.push({ t, e: 'step.block', d: { turnId, index: state.stepCounter, at: 0, kind: 'thinking' } });
+        }
+      } else if (p.type === 'reasoning') {
+        const summaryText = Array.isArray(p.summary) ? p.summary.map((s) => s?.text ?? '').filter(Boolean).join(' ') : '';
+        const turnId = `cx_${++state.stepCounter}`;
+        events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
+        events.push({ t, e: 'step.block', d: { turnId, index: state.stepCounter, at: 0, kind: 'thinking' } });
+        if (summaryText) {
+          events.push({
+            t,
+            e: 'step.close',
+            d: { turnId, index: state.stepCounter, agentId: null, stopReason: 'thinking', blocks: [{ at: 0, kind: 'thinking', id: null, name: null, text: cut(summaryText, 4000), input: null }] },
+          });
+        }
+      } else if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+        const [name, input] = parseCodexToolCall(p.name, p.arguments ?? p.input);
         const callId = p.call_id || `cx_${++state.stepCounter}`;
         const turnId = `cx_${++state.stepCounter}`;
         state.toolMap.set(callId, { name, input });
@@ -255,7 +346,7 @@ export class CodexProvider {
       } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
         const callId = p.call_id || '';
         const prev = state.toolMap.get(callId);
-        const output = typeof p.output === 'string' ? p.output : JSON.stringify(p.output ?? '');
+        const output = extractOutputText(p.output);
         events.push({
           t,
           e: 'tool.done',
@@ -263,7 +354,17 @@ export class CodexProvider {
         });
       } else if (p.type === 'message' && p.role === 'assistant') {
         const text = extractMessageText(p);
-        if (text) {
+        if (!text) return;
+        if (p.phase === 'commentary') {
+          const turnId = `cx_${++state.stepCounter}`;
+          events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
+          events.push({ t, e: 'step.block', d: { turnId, index: state.stepCounter, at: 0, kind: 'text' } });
+          events.push({
+            t,
+            e: 'step.close',
+            d: { turnId, index: state.stepCounter, agentId: null, stopReason: 'tool_use', blocks: [{ at: 0, kind: 'text', id: null, name: null, text: cut(text, 4000), input: null }] },
+          });
+        } else if (p.phase === 'final_answer' && !state.activeTurnId) {
           events.push({ t, e: 'turn.complete', d: trim({ reason: 'answer', answer: cut(text, 20000), files: [], made: [] }, 20000) });
         }
       }
@@ -288,27 +389,29 @@ export class CodexProvider {
 
       if (e?.type === 'event_msg') {
         if (p.type === 'user_message') {
-          const text = extractMessageText(p);
+          const text = extractCleanUserPrompt(p);
           if (text) rows.push({ who: 'you', text: cut(text, 2000), ago: Math.max(0, (now - t) / 60000) });
-        } else if (p.type === 'agent_message' || p.type === 'task_complete') {
-          const text = p.last_agent_message || extractMessageText(p);
-          if (text) rows.push({ who: 'claude', text: cut(text, 6000), ago: Math.max(0, (now - t) / 60000) });
+        } else if (p.type === 'task_complete' && p.last_agent_message) {
+          rows.push({ who: 'claude', text: cut(String(p.last_agent_message), 6000), ago: Math.max(0, (now - t) / 60000) });
         } else if (p.type === 'token_count' && p.info?.total_token_usage) {
           const used = p.info.total_token_usage.input_tokens ?? p.info.total_token_usage.total_tokens;
           lastContext = makeContextMeasure(used, p.info.model_context_window ?? 200_000) ?? lastContext;
         }
       } else if (e?.type === 'response_item') {
-        if (p.type === 'function_call' || p.type === 'custom_tool_call') {
-          const [name, input] = canonicalizeTool(p.name, parseArgsJson(p.arguments ?? p.input));
+        if (p.type === 'message' && p.role === 'user') {
+          const text = extractCleanUserPrompt(p);
+          if (text) rows.push({ who: 'you', text: cut(text, 2000), ago: Math.max(0, (now - t) / 60000) });
+        } else if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+          const [name, input] = parseCodexToolCall(p.name, p.arguments ?? p.input);
           const result = buildToolResult(name, input);
           rows.push({ who: 'do', tool: name, input: trim(input, 800), result: trim(result, 800) });
           if (input.file_path && (name === 'Write' || name === 'Edit')) {
             files.set(input.file_path, { path: input.file_path, plus: 1, minus: 0, ...(name === 'Write' && { isNew: true }) });
             if (name === 'Write') made.set(input.file_path, { path: input.file_path, at: t });
           }
-        } else if (p.type === 'message' && p.role === 'assistant') {
+        } else if (p.type === 'message' && p.role === 'assistant' && p.phase === 'commentary') {
           const text = extractMessageText(p);
-          if (text) rows.push({ who: 'claude', text: cut(text, 6000), ago: Math.max(0, (now - t) / 60000) });
+          if (text) rows.push({ who: 'claude', text: cut(text, 4000), ago: Math.max(0, (now - t) / 60000) });
         }
       }
     }

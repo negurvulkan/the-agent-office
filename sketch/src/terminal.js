@@ -175,7 +175,21 @@ export function createTerminalSidebar({ root, esc, lang }) {
     }
 
     const emptyEl = stage.querySelector('.term-empty');
-    if (emptyEl) emptyEl.hidden = terminals.length > 0;
+    if (emptyEl) {
+      emptyEl.hidden = !!activeId;
+      const fl = currentFloor();
+      if (!activeId && terminals.length > 0 && filterFloor) {
+        emptyEl.innerHTML = `<b>${t(`Kein Terminal auf dem ${fl}. OG`, `No terminal on Floor ${fl}`, `${fl} 楼暂无终端`)}</b>
+          <p>${t(`Es laufen ${terminals.length} Terminal(s) auf anderen Etagen.`, `${terminals.length} terminal(s) running on other floors.`, `其他楼层有 ${terminals.length} 个终端正在运行。`)}</p>
+          <div class="term-empty-ac">
+            <button type="button" class="term-btn hot" data-tm="new-shell">+ Shell (${fl}. OG)</button>
+            <button type="button" class="term-btn" data-tm="filter">${t('Alle Etagen zeigen', 'Show all floors', '显示全部楼层')}</button>
+            <button type="button" class="term-btn" data-tm="bind-first">${t(`Erstes Terminal → ${fl}. OG`, `Move tab → Floor ${fl}`, `绑定到此楼层`)}</button>
+          </div>`;
+      } else if (!activeId) {
+        emptyEl.innerHTML = `<b>${t('Terminal-Sidebar bereit', 'Terminal Sidebar Ready', '终端侧边栏就绪')}</b><p>${t('Klicke oben auf "+ Shell" oder starte direkt Claude, Codex oder OpenCode auf diesem Stockwerk.', 'Click "+ Shell" above or launch Claude, Codex, or OpenCode directly on this floor.', '点击上方 “+ Shell”，或直接在本楼层启动 Claude、Codex、OpenCode。')}</p>`;
+      }
+    }
     requestAnimationFrame(() => {
       fitActive();
       const inst = instances.get(activeId);
@@ -200,7 +214,7 @@ export function createTerminalSidebar({ root, esc, lang }) {
     const fl = currentFloor();
     const visible = filterFloor ? terminals.filter(x => !x.floor || x.floor === fl) : terminals;
     if (!visible.some(x => x.id === activeId)) {
-      activeId = visible[0]?.id ?? terminals[0]?.id ?? null;
+      activeId = visible[0]?.id ?? (filterFloor ? null : terminals[0]?.id ?? null);
     }
 
     const groups = new Map();
@@ -440,6 +454,21 @@ export function createTerminalSidebar({ root, esc, lang }) {
     const act = b.dataset.tm;
     if (act === 'hide') return setOpen(false);
     if (act === 'filter') { filterFloor = !filterFloor; return renderTabs(); }
+    if (act === 'bind-first') {
+      const first = terminals[0];
+      if (!first) return;
+      const floor = currentFloor();
+      first.floor = floor;
+      activeId = first.id;
+      if (W.watch) {
+        await fetch(`/term/bind?id=${encodeURIComponent(first.id)}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ floor }),
+        }).catch(() => {});
+      }
+      return renderTabs();
+    }
     if (act === 'new-shell') return spawnTerminal({ floor: currentFloor(), title: 'zsh' });
     if (act === 'new-cli') return spawnTerminal({ floor: currentFloor(), launchCli: b.dataset.cli, title: b.dataset.cli });
     if (act === 'pick') {

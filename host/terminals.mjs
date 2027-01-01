@@ -222,6 +222,43 @@ export class TerminalManager {
     return out;
   }
 
+  retargetSessionId(oldId, newId) {
+    let changed = false;
+    for (const entry of this.terminals.values()) {
+      if (entry.sessionId === oldId) {
+        entry.sessionId = newId;
+        changed = true;
+      }
+    }
+    if (changed) this.broadcastEvent('list', { terminals: this.list() });
+  }
+
+  syncTerminalForSession(session) {
+    if (!session?.id || !session?.floor) return null;
+    const norm = (p) => String(p ?? '').replace(/\/+$/, '');
+    const root = norm(session.root);
+    let match = [...this.terminals.values()].find((t) => t.sessionId === session.id);
+    if (!match && root) {
+      match = [...this.terminals.values()].find(
+        (t) => t.status === 'running' && !t.sessionId && norm(t.cwd) === root && (!t.provider || t.provider === session.provider),
+      );
+    }
+    if (!match) return null;
+    const changed = match.floor !== session.floor || match.sessionId !== session.id || match.provider !== session.provider;
+    if (changed) {
+      const prov = session.provider ? getProvider(session.provider) : null;
+      match.floor = session.floor;
+      match.sessionId = session.id;
+      if (prov) {
+        match.provider = prov.id;
+        match.providerShort = prov.short;
+        match.accent = prov.accent;
+      }
+      this.broadcastEvent('list', { terminals: this.list() });
+    }
+    return this.summary(match);
+  }
+
   close(id) {
     const entry = this.terminals.get(id);
     if (!entry) return false;

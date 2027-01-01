@@ -11,7 +11,7 @@ import {
 } from '../host/providers/registry.mjs';
 import { buildCanonicalHistoryBundle, canonicalizeTool } from '../host/providers/base.mjs';
 import { summarizeClaudeEntries, ClaudeProvider } from '../host/providers/claude.mjs';
-import { summarizeCodexEntries, CodexProvider } from '../host/providers/codex.mjs';
+import { summarizeCodexEntries, CodexProvider, parseCodexToolCall } from '../host/providers/codex.mjs';
 import { OpenCodeProvider } from '../host/providers/opencode.mjs';
 import { MultiProviderWatcher } from '../host/watcher.mjs';
 import { createHostServer } from '../host/server.mjs';
@@ -115,6 +115,76 @@ test('CodexProvider summarizes and translates Codex JSONL sessions', () => {
   for (const e of entries) prov.translateEntry(state, e, events, false);
   assert.ok(events.some((ev) => ev.e === 'session.model' && ev.d.model === 'gpt-5-codex'));
   assert.ok(events.some((ev) => ev.e === 'permit' && ev.d.what === 'npm test'));
+});
+
+test('CodexProvider handles Codex 0.180+ task_started, wrapper filtering, commentary, exec tool calls, and syncTerminalForSession', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const entries = [
+    { type: 'session_meta', timestamp: '2027-01-01T15:36:43Z', payload: { cwd: '/tmp/repo-codex', model_provider: 'openai' } },
+    { type: 'event_msg', timestamp: '2027-01-01T15:36:44Z', payload: { type: 'task_started', turn_id: 'turn_1' } },
+    { type: 'response_item', timestamp: '2027-01-01T15:36:44Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n<cwd>/tmp/repo-codex</cwd>' }] } },
+    { type: 'turn_context', timestamp: '2027-01-01T15:36:45Z', payload: { cwd: '/tmp/repo-codex', model: 'gpt-6.3-astra' } },
+    { type: 'response_item', timestamp: '2027-01-01T15:36:46Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Gibt es Bugs?' }] } },
+    { type: 'response_item', timestamp: '2027-01-01T15:36:47Z', payload: { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'Prüfe Code.' }] } },
+    { type: 'response_item', timestamp: '2027-01-01T15:36:48Z', payload: { type: 'custom_tool_call', call_id: 'c_exec', name: 'exec', input: 'text(await tools.exec_command({cmd:"npm test"}))' } },
+    { type: 'response_item', timestamp: '2027-01-01T15:36:49Z', payload: { type: 'custom_tool_call_output', call_id: 'c_exec', output: [{ type: 'input_text', text: 'All passed' }] } },
+    { type: 'token_usage_record', timestamp: '2027-01-01T15:36:50Z', payload: { model: 'gpt-6.2-sol' } },
+  ];
+
+  const midSummary = summarizeCodexEntries(entries, 'rollout_real');
+  assert.equal(midSummary.title, 'Gibt es Bugs?');
+  assert.equal(midSummary.model, 'gpt-6.2-sol');
+  assert.equal(midSummary.status, 'busy');
+
+  const [toolName, toolInput] = parseCodexToolCall('exec', 'text(await tools.exec_command({cmd:"npm test"}))');
+  assert.equal(toolName, 'Bash');
+  assert.equal(toolInput.command, 'npm test');
+
+  const prov = new CodexProvider();
+  const evs = [];
+  const state = { id: 'cx_real', emittedModel: '', toolMap: new Map(), stepCounter: 0, activeTurnId: '' };
+  for (const e of entries) prov.translateEntry(state, e, evs, false);
+
+  assert.equal(evs.filter((e) => e.e === 'prompt.submit').length, 1);
+  assert.equal(evs.find((e) => e.e === 'prompt.submit').d.text, 'Gibt es Bugs?');
+  assert.equal(evs.filter((e) => e.e === 'turn.complete').length, 0);
+  assert.ok(evs.some((e) => e.e === 'step.tool' && e.d.name === 'Bash'));
+  assert.ok(evs.some((e) => e.e === 'tool.done' && e.d.tool === 'Bash'));
+  assert.ok(evs.some((e) => e.e === 'session.model' && e.d.model === 'gpt-6.2-sol'));
+
+  prov.translateEntry(state, { type: 'event_msg', timestamp: '2027-01-01T15:36:55Z', payload: { type: 'task_complete', last_agent_message: 'Fertig.' } }, evs, false);
+  assert.equal(evs.filter((e) => e.e === 'turn.complete').length, 1);
+
+  // TerminalManager automatically binds an unbound running shell in matching cwd to active session floor
+  const tm = new TerminalManager({
+    spawnPty: () => {
+      const p = new EventEmitter();
+      p.stdout = new PassThrough();
+      p.stdin = new PassThrough();
+      p.stdin.writable = true;
+      p.kill = () => {};
+      return p;
+    },
+  });
+  const tmpProj = mkdtempSync(join(tmpdir(), 'tao-autobind-'));
+  try {
+    const term = tm.create({ floor: 2, cwd: tmpProj, title: 'zsh' });
+    const synced = tm.syncTerminalForSession({
+      id: 'cx_real',
+      floor: 4,
+      provider: 'codex',
+      providerShort: 'CX',
+      accent: '#10A37F',
+      root: tmpProj,
+    });
+    assert.equal(synced.id, term.id);
+    assert.equal(synced.floor, 4);
+    assert.equal(synced.provider, 'codex');
+  } finally {
+    tm.closeAll();
+    rmSync(tmpProj, { recursive: true, force: true });
+  }
 });
 
 test('OpenCodeProvider reads SQLite session, message, and part tables cleanly', async () => {

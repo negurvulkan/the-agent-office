@@ -15,7 +15,7 @@ import {
 } from './base.mjs';
 import { PROVIDERS } from './registry.mjs';
 
-const MAX_SESSIONS = 25;
+const MAX_SESSIONS = 12;
 
 function extractTextFromContent(content) {
   if (typeof content === 'string') return content.trim();

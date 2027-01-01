@@ -31,6 +31,7 @@ export class MultiProviderWatcher {
     this.nextFloor = 2;
     this.timer = null;
     this.scanning = false;
+    this.initialScanDone = false;
   }
 
   assignFloor(id, providerId = null, root = '') {
@@ -153,13 +154,18 @@ export class MultiProviderWatcher {
     if (this.scanning) return;
     this.scanning = true;
     try {
+      const initialBatch = [];
       const hooks = {
-        assignFloor: (id, providerId, root) => this.assignFloor(id, providerId, root),
+        assignFloor: (id, providerId, root) => (this.initialScanDone ? this.assignFloor(id, providerId, root) : null),
         onSessionActive: (state) => {
+          this.sessions.set(state.id, state);
+          if (!this.initialScanDone) {
+            initialBatch.push(state);
+            return;
+          }
           if (state.id && !state.pending) {
             state.floor = this.assignFloor(state.id, state.provider, state.root);
           }
-          this.sessions.set(state.id, state);
           this.onSessionActive(state.id, state);
         },
         onEvents: (state, events) => {
@@ -175,6 +181,15 @@ export class MultiProviderWatcher {
       this.providers.claude.scan(hooks);
       this.providers.codex.scan(hooks);
       await this.providers.opencode.scan(hooks);
+
+      if (!this.initialScanDone) {
+        this.initialScanDone = true;
+        initialBatch.sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0));
+        for (const state of initialBatch) {
+          state.floor = this.assignFloor(state.id, state.provider, state.root);
+          this.onSessionActive(state.id, state);
+        }
+      }
     } finally {
       this.scanning = false;
     }

@@ -18,7 +18,7 @@ import { cut, trim } from '../../anti-office-plugin/lib/redact.mjs';
 import { PROVIDERS } from './registry.mjs';
 
 const GEMINI_PRODUCTS = ['antigravity', 'antigravity-ide', 'antigravity-cli'];
-const MAX_SESSIONS = 25;
+const MAX_SESSIONS = 12;
 
 export class AntigravityProvider {
   constructor() {

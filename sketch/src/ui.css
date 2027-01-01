@@ -783,3 +783,4 @@ html[lang=en] #ui :is(.opt small,.log .me p,.md p,.md li,.md td,.cd small,.cd p)
 #ui .term-empty{height:100%;display:grid;place-content:center;text-align:center;padding:24px;color:rgba(255,248,236,.75);gap:8px;font-size:13px}
 #ui .term-empty[hidden]{display:none}
 @media (max-width:900px){#ui .termdock{right:calc(240*var(--u))}#ui .termside{width:100vw!important;max-width:100vw}}
+#ui .term-empty-ac{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:6px}

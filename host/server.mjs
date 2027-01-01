@@ -154,11 +154,13 @@ export function createHostServer(options = {}) {
   }
 
   const watcher = new MultiProviderWatcher({
-    onSessionActive(id) {
+    onSessionActive(id, state) {
       getRoom(id, false);
+      if (state) terminalManager.syncTerminalForSession(state);
     },
-    onEvents(id, events) {
+    onEvents(id, events, state) {
       getRoom(id, false);
+      if (state) terminalManager.syncTerminalForSession(state);
       if (pages.size === 0 || events.length === 0) return;
       const chunk = events.map((ev) => `${id}\t${JSON.stringify(ev)}\n`).join('');
       broadcast(chunk);
@@ -166,6 +168,7 @@ export function createHostServer(options = {}) {
     onPendingReplaced(oldId, newId) {
       rooms.delete(oldId);
       broadcast(`\t${JSON.stringify({ off: oldId, why: 'end' })}\n`);
+      terminalManager.retargetSessionId(oldId, newId);
       getRoom(newId, false);
       sendReplay(newId);
     },
