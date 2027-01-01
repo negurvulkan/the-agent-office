@@ -16,6 +16,11 @@ import { OpenCodeProvider } from '../host/providers/opencode.mjs';
 import { MultiProviderWatcher } from '../host/watcher.mjs';
 import { createHostServer } from '../host/server.mjs';
 import { buildLaunchCommand, launchSession, shellQuote } from '../host/launcher.mjs';
+import { TerminalManager } from '../host/terminals.mjs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
 
 test('provider registry normalizes prefixed and unprefixed session IDs cleanly', () => {
   assert.equal(getProvider('cc').id, 'claude');
@@ -269,7 +274,7 @@ test('MultiProviderWatcher inherits pending floor and POST /sessions/new creates
     const newRes = await fetch(`${base}/sessions/new`, {
       method: 'POST',
       headers: { Cookie: cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ provider: 'claude', cwd: tmpProj, prompt: 'Inspect repo' }),
+      body: JSON.stringify({ provider: 'claude', cwd: tmpProj, prompt: 'Inspect repo', target: 'external' }),
     });
     assert.equal(newRes.status, 200);
     const created = await newRes.json();
@@ -280,6 +285,121 @@ test('MultiProviderWatcher inherits pending floor and POST /sessions/new creates
     const shelfRes = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } });
     const shelf = await shelfRes.json();
     assert.ok(shelf.some((s) => s.id === created.id && s.floor === created.floor));
+  } finally {
+    await host.stop();
+    rmSync(tmpHome, { recursive: true, force: true });
+    rmSync(tmpProj, { recursive: true, force: true });
+  }
+});
+
+test('pty-runner.py spawns a real pseudo-terminal and emits JSON data + exit frames', () => {
+  const runner = join(ROOT_DIR, 'host', 'pty-runner.py');
+  const res = spawnSync(
+    'python3',
+    ['-u', runner, '--cwd', tmpdir(), '--cols', '80', '--rows', '24', '--', '/bin/sh', '-c', 'printf PTY_WORKS_OK'],
+    { input: '', encoding: 'utf8', timeout: 5000 },
+  );
+  assert.equal(res.status, 0);
+  const frames = res.stdout
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+  const combined = frames
+    .filter((f) => f.t === 'data')
+    .map((f) => Buffer.from(f.b64, 'base64').toString('utf8'))
+    .join('');
+  assert.match(combined, /PTY_WORKS_OK/);
+  assert.ok(frames.some((f) => f.t === 'exit' && f.code === 0));
+});
+
+test('host serves vendored xterm ESM assets and manages multi-tab sidebar terminals per floor', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const tmpHome = mkdtempSync(join(tmpdir(), 'tao-term-'));
+  const tmpProj = mkdtempSync(join(tmpdir(), 'tao-term-proj-'));
+
+  const spawned = [];
+  const fakeSpawnPty = ({ id, cwd, cols, rows, command }) => {
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stdin = new PassThrough();
+    proc.stdin.writable = true;
+    proc.kill = () => {};
+    spawned.push({ id, cwd, cols, rows, command, proc });
+    setImmediate(() => {
+      proc.stdout.write(JSON.stringify({ t: 'data', b64: Buffer.from(`ready:${command || 'zsh'}\r\n`).toString('base64') }) + '\n');
+    });
+    return proc;
+  };
+
+  const host = createHostServer({
+    home: tmpHome,
+    port: 0,
+    quiet: true,
+    spawnPty: fakeSpawnPty,
+    checkProviderBinary: () => ({ available: true, binary: '/usr/local/bin/codex' }),
+  });
+  const info = await host.start();
+  try {
+    const base = `http://127.0.0.1:${info.port}`;
+    const enterRes = await fetch(`${base}/enter`, { method: 'POST', body: info.ticket });
+    const cookie = enterRes.headers.get('set-cookie').split(';')[0];
+
+    // Vendored xterm ESM + CSS assets
+    const xtermRes = await fetch(`${base}/lib/@xterm/xterm/lib/xterm.mjs`, { headers: { Cookie: cookie } });
+    assert.equal(xtermRes.status, 200);
+    const fitRes = await fetch(`${base}/lib/@xterm/addon-fit/lib/addon-fit.mjs`, { headers: { Cookie: cookie } });
+    assert.equal(fitRes.status, 200);
+
+    // Create a shell tab bound to floor 3
+    const termRes = await fetch(`${base}/term/new`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ floor: 3, provider: 'claude', cwd: tmpProj, title: 'dev-shell' }),
+    });
+    assert.equal(termRes.status, 200);
+    const { terminal } = await termRes.json();
+    assert.equal(terminal.floor, 3);
+    assert.equal(terminal.title, 'dev-shell');
+
+    // Rebind floor & resize
+    const bindRes = await fetch(`${base}/term/bind?id=${encodeURIComponent(terminal.id)}`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ floor: 5 }),
+    });
+    assert.equal(bindRes.status, 200);
+    const bound = await bindRes.json();
+    assert.equal(bound.terminal.floor, 5);
+
+    const resizeRes = await fetch(`${base}/term/resize?id=${encodeURIComponent(terminal.id)}`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ cols: 110, rows: 35 }),
+    });
+    assert.equal(resizeRes.status, 204);
+
+    // Create CLI office via elevator directly in sidebar
+    const newSesRes = await fetch(`${base}/sessions/new`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'codex', cwd: tmpProj, prompt: 'Run audit', target: 'sidebar' }),
+    });
+    assert.equal(newSesRes.status, 200);
+    const newSes = await newSesRes.json();
+    assert.equal(newSes.target, 'sidebar');
+    assert.ok(newSes.terminalId);
+
+    const listRes = await fetch(`${base}/term/list`, { headers: { Cookie: cookie } });
+    const list = await listRes.json();
+    assert.equal(list.length, 2);
+
+    const closeRes = await fetch(`${base}/term/close?id=${encodeURIComponent(terminal.id)}`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(closeRes.status, 204);
   } finally {
     await host.stop();
     rmSync(tmpHome, { recursive: true, force: true });

@@ -13,9 +13,13 @@ Aufbauend auf [Anti-Office](https://github.com/negurvulkan/anti-office) und dem 
   - **Codex CLI**: `~/.codex/sessions/**/*.jsonl` + optionaler Hook (`hooks/provider-hook.mjs --provider codex`)
   - **OpenCode**: `~/.local/share/opencode/opencode.db` (SQLite via `node:sqlite`) + optionales Plugin (`plugins/opencode/the-agent-office.js`)
 - **Virtuelles Smartphone (`H` oder Klick aufs Schreibtisch-Handy)**:
-  - **Etagen**: Alle aktiven Büros nach Stockwerk und Anbieter im Blick, mit direktem *„Fahrstuhl rufen“* oder *„App öffnen“*
+  - **Etagen**: Alle aktiven Büros nach Stockwerk und Anbieter im Blick, mit direktem *„Fahrstuhl rufen“*, **`>_ Terminal`** oder *„App öffnen“*
+  - **Neues Büro über Fahrstuhl**: Direkt am 3D-Fahrstuhl (`E`) oder im Smartphone per *„+ Neues Büro über Fahrstuhl“* anlegen — CLI-Anbieter (`Claude Code`, `Codex CLI`, `OpenCode`) starten direkt in einem neuen Sidebar-Terminal auf dem passenden Stockwerk
   - **Meldungen**: Push-Inbox, wenn andere Büros auf Eingaben/Freigaben warten, scheitern oder fertig werden — inkl. **Quick-Reply** direkt vom Handy aus
   - **Anbieter**: Auto-Erkennung lokaler Installationen + Status
+- **Terminal-Sidebar (`K` oder Klick auf `>_ Terminals`)**:
+  - Einklappbare rechte Sidebar neben der 3D-Szene mit beliebig vielen **PTY-Shell-Tabs** (`zsh` / `claude` / `codex` / `opencode` via `xterm.js` + `host/pty-runner.py`)
+  - **Stockwerks-Gruppierung & Auto-Fokus**: Tabs lassen sich pro Etage gruppieren, umhängen und per Fahrstuhl automatisch fokussieren
 - **Dreispachig**: Deutsch (`de`), Englisch (`en`), Chinesisch (`zh`) + dynamischer Modellname über der Hauptagentin.
 
 ## Start

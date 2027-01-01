@@ -322,7 +322,7 @@ export function liver({ dir, ui, swap, panel }) {
     // 一打开页面就先连上，等开了门再摆
     connect() {
       // 小程序打开这个窗口时，网址里带着一张用过就作废的票，拿它换进门的凭证。刷新、换布景重开的，凭证还在
-      const h = location.hash.slice(1), door = h ? post('/enter', h).then(r => { if (r.ok) history.replaceState(null, '', location.pathname + location.search); }).catch(() => {}) : Promise.resolve(); W.watch = WATCH; first = door.then(() => { listen(); browse(); return look(); }); held = door.then(() => fetch('/keep')).then(r => (r.ok ? r.json() : null)).then(k => { last = k?.kept?.at; return k; }).catch(() => null);
+      const h = location.hash.slice(1), door = h ? post('/enter', h).then(r => { if (r.ok) history.replaceState(null, '', location.pathname + location.search); }).catch(() => {}) : Promise.resolve(); W.watch = WATCH; first = door.then(() => { bus.emit('auth:ready'); listen(); browse(); return look(); }); held = door.then(() => fetch('/keep')).then(r => (r.ok ? r.json() : null)).then(k => { last = k?.kept?.at; return k; }).catch(() => null);
       addEventListener('pagehide', () => { if (kept != null) navigator.sendBeacon('/keep', mine()); navigator.sendBeacon('/bye'); });      // 走之前把最后写的几个字也存上，再打个招呼：这是正常走的，不是崩了
       bus.on('answer', a => { if (on && a.list) tell(a.session, { kind: 'answer', ask: a.id, picks: a.list.map(x => x.picks), own: a.list.map(x => x.own) }); keep(true); }); bus.on('message', a => { if (on) tell(a.session, { kind: 'say', text: a.text }); keep(true); });
       bus.on('phone:send', a => { if (on && a?.session && a?.text) tell(a.session, { kind: 'say', text: a.text }); });

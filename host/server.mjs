@@ -30,7 +30,9 @@ import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MultiProviderWatcher, normalizeSessionId } from './watcher.mjs';
-import { launchSession, pickFolderDialog } from './launcher.mjs';
+import { buildCliCommand, checkProviderBinary, launchSession, pickFolderDialog } from './launcher.mjs';
+import { TerminalManager } from './terminals.mjs';
+import { getProvider } from './providers/registry.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -81,7 +83,7 @@ const TEXT_RE =
   /^[^.].*\.(md|mdx|markdown|txt|log|csv|tsv|rst|tex|json|jsonl|xml|ya?ml|toml|ini|html?|css|scss|tsx?|jsx|vue|svelte|c|h|cc|cpp|hpp|cs|java|kt|go|rs|rb|php|swift|lua|sql|mjs|cjs|py|sh)$/i;
 
 const ASSET_RE =
-  /^\/((src|lib(\/[a-zA-Z0-9@][a-zA-Z0-9@._-]*)+)\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.(js|css|woff2)|hero\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.vrm)$/;
+  /^\/((src|lib(\/[a-zA-Z0-9@][a-zA-Z0-9@._-]*)+)\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.(m?js|css|woff2)|hero\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.vrm)$/;
 
 const rand = (n = 24) => randomBytes(n).toString('base64url');
 
@@ -118,6 +120,9 @@ export function createHostServer(options = {}) {
 
   const rooms = new Map(); // id -> { seen, again, mailWaiters, letters, fromHook }
   const pages = new Set(); // res streams for /feed
+  const terminalManager = new TerminalManager({
+    ...(options.spawnPty && { spawnPty: options.spawnPty }),
+  });
 
   function getRoom(id, fromHook = false) {
     let r = rooms.get(id);
@@ -349,7 +354,7 @@ export function createHostServer(options = {}) {
         const type =
           ext === '.css'
             ? 'text/css; charset=utf-8'
-            : ext === '.js'
+            : ext === '.js' || ext === '.mjs'
               ? 'text/javascript; charset=utf-8'
               : ext === '.vrm'
                 ? 'application/octet-stream'
@@ -684,19 +689,61 @@ export function createHostServer(options = {}) {
           res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
           return;
         }
-        const launchOpts = {
-          provider: payload.provider || 'antigravity',
-          cwd: payload.cwd || '',
-          prompt: payload.prompt || '',
-        };
-        if (options.launchRunner) launchOpts.runner = options.launchRunner;
-        if (options.checkProviderBinary) launchOpts.checkFn = options.checkProviderBinary;
 
-        const result = launchSession(launchOpts);
-        if (!result.ok) {
+        const target = payload.target === 'external' ? 'external' : 'sidebar';
+        const prov = getProvider(payload.provider || 'antigravity');
+        const targetDir = payload.cwd ? resolve(String(payload.cwd).trim()) : homedir();
+        if (!existsSync(targetDir) || !statSync(targetDir).isDirectory()) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify(result));
+          res.end(JSON.stringify({ ok: false, error: 'invalid_cwd', cwd: targetDir }));
           return;
+        }
+
+        let result;
+        let sidebarCommand = '';
+        if (target === 'sidebar' && prov.id !== 'antigravity') {
+          const checkFn = options.checkProviderBinary ?? checkProviderBinary;
+          const binInfo = checkFn(prov.id);
+          if (!binInfo.available) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              ok: false,
+              error: 'binary_missing',
+              provider: prov.id,
+              providerLabel: prov.name,
+              binary: binInfo.binary,
+            }));
+            return;
+          }
+          sidebarCommand = buildCliCommand({
+            providerId: prov.id,
+            prompt: payload.prompt || '',
+            binPath: binInfo.binary,
+            cwd: targetDir,
+          });
+          result = {
+            ok: true,
+            provider: prov.id,
+            providerLabel: prov.name,
+            cwd: targetDir,
+            command: sidebarCommand,
+            clipboardCopied: false,
+          };
+        } else {
+          const launchOpts = {
+            provider: prov.id,
+            cwd: targetDir,
+            prompt: payload.prompt || '',
+          };
+          if (options.launchRunner) launchOpts.runner = options.launchRunner;
+          if (options.checkProviderBinary) launchOpts.checkFn = options.checkProviderBinary;
+
+          result = launchSession(launchOpts);
+          if (!result.ok) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(result));
+            return;
+          }
         }
 
         const pending = watcher.createPendingOffice({
@@ -707,6 +754,18 @@ export function createHostServer(options = {}) {
         });
         getRoom(pending.id, false);
         await sendReplay(pending.id);
+
+        let terminal = null;
+        if (target === 'sidebar' && prov.id !== 'antigravity') {
+          terminal = terminalManager.create({
+            floor: pending.floor,
+            provider: pending.provider,
+            sessionId: pending.id,
+            cwd: pending.root,
+            title: pending.providerLabel,
+            command: sidebarCommand,
+          });
+        }
 
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({
@@ -720,8 +779,115 @@ export function createHostServer(options = {}) {
           title: pending.title,
           cwd: pending.root,
           command: result.command,
+          target: terminal ? 'sidebar' : 'external',
+          ...(terminal && { terminalId: terminal.id }),
           clipboardCopied: result.clipboardCopied,
         }));
+        return;
+      }
+
+      if (pathname === '/term/list' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(terminalManager.list()));
+        return;
+      }
+
+      if (pathname === '/term/stream' && req.method === 'GET') {
+        terminalManager.subscribe(req, res);
+        return;
+      }
+
+      if (pathname === '/term/new' && req.method === 'POST') {
+        const body = await readBody(req, 32 * 1024);
+        let payload = {};
+        try {
+          payload = JSON.parse(body || '{}');
+        } catch {
+          res.writeHead(400).end();
+          return;
+        }
+        let command = String(payload.command || '');
+        if (payload.launchCli && !command) {
+          const checkFn = options.checkProviderBinary ?? checkProviderBinary;
+          const binInfo = checkFn(payload.launchCli);
+          if (!binInfo.available) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'binary_missing', provider: payload.launchCli, binary: binInfo.binary }));
+            return;
+          }
+          command = buildCliCommand({
+            providerId: payload.launchCli,
+            prompt: payload.prompt || '',
+            binPath: binInfo.binary,
+            cwd: payload.cwd || '',
+          });
+        }
+        const terminal = terminalManager.create({
+          floor: payload.floor ?? 2,
+          provider: payload.provider || '',
+          sessionId: payload.sessionId || '',
+          cwd: payload.cwd || '',
+          title: payload.title || '',
+          command,
+          cols: payload.cols,
+          rows: payload.rows,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, terminal }));
+        return;
+      }
+
+      if (pathname === '/term/in' && req.method === 'POST') {
+        const termId = url.searchParams.get('id') ?? '';
+        const body = await readBody(req, LETTER_MAX);
+        let data = '';
+        try {
+          data = JSON.parse(body || '{}').data ?? '';
+        } catch {
+          res.writeHead(400).end();
+          return;
+        }
+        const ok = terminalManager.write(termId, data);
+        res.writeHead(ok ? 204 : 404).end();
+        return;
+      }
+
+      if (pathname === '/term/resize' && req.method === 'POST') {
+        const termId = url.searchParams.get('id') ?? '';
+        const body = await readBody(req, 4096);
+        let payload = {};
+        try {
+          payload = JSON.parse(body || '{}');
+        } catch {
+          res.writeHead(400).end();
+          return;
+        }
+        const ok = terminalManager.resize(termId, payload.cols, payload.rows);
+        res.writeHead(ok ? 204 : 404).end();
+        return;
+      }
+
+      if (pathname === '/term/bind' && req.method === 'POST') {
+        const termId = url.searchParams.get('id') ?? '';
+        const body = await readBody(req, 4096);
+        let payload = {};
+        try {
+          payload = JSON.parse(body || '{}');
+        } catch {
+          res.writeHead(400).end();
+          return;
+        }
+        const terminal = terminalManager.bind(termId, payload);
+        res.writeHead(terminal ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8' });
+        if (terminal) res.end(JSON.stringify({ ok: true, terminal }));
+        else res.end();
+        return;
+      }
+
+      if (pathname === '/term/close' && req.method === 'POST') {
+        const termId = url.searchParams.get('id') ?? '';
+        const ok = terminalManager.close(termId);
+        res.writeHead(ok ? 204 : 404).end();
         return;
       }
 
@@ -792,6 +958,7 @@ export function createHostServer(options = {}) {
 
   function cleanup() {
     watcher.stop();
+    terminalManager.closeAll();
     for (const r of rooms.values()) {
       for (const w of r.mailPollers) w();
     }
@@ -831,7 +998,7 @@ export function createHostServer(options = {}) {
     await new Promise((resolveClose) => server.close(() => resolveClose()));
   }
 
-  return { server, start, stop, getRoom, rooms };
+  return { server, start, stop, getRoom, rooms, terminalManager };
 }
 
 function launchBrowserWindow(url, homeDir) {

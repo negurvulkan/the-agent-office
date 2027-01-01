@@ -60,6 +60,16 @@ export function checkProviderBinary(providerId) {
   };
 }
 
+export function buildCliCommand({ providerId, prompt, binPath, cwd }) {
+  const prov = getProvider(providerId);
+  const cleanPrompt = String(prompt ?? '').trim();
+  const exe = binPath ? shellQuote(binPath) : BINARIES[prov.id];
+  if (prov.id === 'claude' || prov.id === 'codex') {
+    return cleanPrompt ? `${exe} ${shellQuote(cleanPrompt)}` : exe;
+  }
+  return cwd ? `${exe} ${shellQuote(resolve(cwd))}` : exe;
+}
+
 export function buildLaunchCommand({ providerId, cwd, prompt, binPath }) {
   const prov = getProvider(providerId);
   const cleanCwd = resolve(cwd || homedir());
@@ -74,17 +84,8 @@ export function buildLaunchCommand({ providerId, cwd, prompt, binPath }) {
     };
   }
 
-  const exe = binPath ? shellQuote(binPath) : BINARIES[prov.id];
-  if (prov.id === 'claude' || prov.id === 'codex') {
-    const cmd = cleanPrompt
-      ? `cd ${shellQuote(cleanCwd)} && ${exe} ${shellQuote(cleanPrompt)}`
-      : `cd ${shellQuote(cleanCwd)} && ${exe}`;
-    return { type: 'terminal', cwd: cleanCwd, prompt: cleanPrompt, command: cmd };
-  }
-
-  // OpenCode starts interactively in the directory; if a prompt was given, keep it in clipboard.
-  const cmd = `cd ${shellQuote(cleanCwd)} && ${exe} ${shellQuote(cleanCwd)}`;
-  return { type: 'terminal', cwd: cleanCwd, prompt: cleanPrompt, command: cmd };
+  const cliCmd = buildCliCommand({ providerId: prov.id, prompt: cleanPrompt, binPath, cwd: cleanCwd });
+  return { type: 'terminal', cwd: cleanCwd, prompt: cleanPrompt, command: `cd ${shellQuote(cleanCwd)} && ${cliCmd}` };
 }
 
 function defaultRunner(plan) {

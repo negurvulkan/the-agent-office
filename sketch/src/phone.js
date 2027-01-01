@@ -154,6 +154,7 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
             ? `<span class="ph-here">${t('Du bist hier', 'Current floor', '当前所在楼层')}</span>`
             : `<button type="button" class="ph-btn hot" data-ph="go" data-id="${esc(s.id)}">${t('Fahrstuhl rufen', 'Take elevator', '乘电梯前往')}</button>`}
           ${s.canReply !== false && !s.here ? `<button type="button" class="ph-btn" data-ph="reply-to" data-id="${esc(s.id)}">${t('Nachricht', 'Message', '发消息')}</button>` : ''}
+          <button type="button" class="ph-btn" data-ph="open-term" data-floor="${floor}">&gt;_ Terminal</button>
           ${W.watch ? `<button type="button" class="ph-btn" data-ph="visit" data-id="${esc(s.id)}">${t('App', 'Open app', '切到客户端')}</button>` : ''}
         </div>
       </div>`;
@@ -334,6 +335,12 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
       nPhone.querySelector('.ph-in')?.focus();
       return;
     }
+    if (act === 'open-term') {
+      const floor = Number(b.dataset.floor) || 2;
+      setOpen(false);
+      bus.emit('term:open', { floor });
+      return;
+    }
     if (act === 'open-link') {
       setOpen(false);
       W.mods.ui?.menu?.(true, 'link');
@@ -424,6 +431,9 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
           toast?.({ title: t('Prompt in Zwischenablage', 'Prompt copied to clipboard', '提示词已复制到剪贴板'), text: `${data.floor}. OG · ${data.providerLabel}`, safe: true, level: 'done' });
         }
         bus.emit('goto', data.id);
+        if (data.terminalId) {
+          bus.emit('term:open', { floor: data.floor, terminalId: data.terminalId });
+        }
       } catch {
         creatorError = t('Verbindung zum Host fehlgeschlagen.', 'Failed to reach local host bridge.', '连接本地宿主失败。');
         creatorBusy = false;

@@ -6,6 +6,7 @@ import { drawPlan } from 'cw/plan.js';
 import * as Cl from 'cw/client.js';
 import { zh, EN, LANG, chars } from 'cw/lang.js';
 import { createPhone } from 'cw/phone.js';
+import { createTerminalSidebar } from 'cw/terminal.js';
 
 const GUARD = 0.6, ARM = 1.5, CPS = chars(40);          // 出现后多久才收按键；选中后多久才交出去；每秒几个字
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -158,6 +159,8 @@ export async function init() {
   const nSes = put('ses'), nMt = put('mt pl'), nWt = put('wt'), nSub = put('sub pl'), nPre = put('pre pv'), nTos = put('tos'), nHn = put('hn'), nBan = put('ban');
   const nDlg = put('dlg pl', 'section'), nOpts = put('opts'), nStem = put('stem'), nTray = put('tray pl', 'section'), nGoods = put('goods pl', 'section'), nRep = put('rep pl', 'section'), nPaper = put('paper', 'section'), nOv = put('ov', 'section'), nBk = put('bk pl', 'section'), nMap = put('map'), nPk = put('pk pl'), nGo1 = put('go1 pl'), nPop = put('pop'), nMenu = put('mn', 'section'), nDev = put('dev');
   const phone = createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang: LANG });
+  const terminal = createTerminalSidebar({ root, esc, lang: LANG });
+  bus.on('toast:err', msg => toast({ title: String(msg || 'Error'), safe: true, level: 'fail' }));
   show(nTos, true); nTos.setAttribute('role', 'status');
   for (const [n, l] of [[nDlg, zh`提问`], [nGoods, zh`输出内容清单`], [nTray, zh`台上的输出内容`], [nRep, zh`跟 ${W.agentName()} 说`], [nPaper, zh`全文`], [nOv, zh`总览`], [nBk, zh`你回来了`], [nMenu, zh`菜单`]]) { n.setAttribute('role', 'dialog'); n.setAttribute('aria-label', l); }
 
@@ -210,7 +213,7 @@ export async function init() {
   const kbd = k => `<span class="kbd">${k}</span>`, RING = { ask: zh`她有问题要问你，按 ${kbd('R')} 过去答`, permit: zh`她在等你去客户端批准，按 ${kbd('R')} 打开`, plan: zh`计划在客户端里等你看，按 ${kbd('R')} 去看`, back: zh`她还等着你回答，按 ${kbd('Esc')} 回去` };
   function ring() { const n = nPaper.querySelector('.rg'), k = !paper.on || W.tape ? '' : waiting?.kind ?? (cur?.kind === 'ask' ? 'back' : ''); nPaper.classList.toggle('asked', !!k); if (n && k && n.dataset.k !== k) { n.dataset.k = k; n.innerHTML = `${ico(WAIT[k]?.[0] ?? 'ask')}<span>${W.watch && k !== 'back' && (k !== 'ask' || W.watch.deaf) ? zh`她在等你：${WAIT[k][1]}` : RING[k]}</span>`; } }
   // 带按钮的界面都把鼠标放出来，关掉就收回去。画面边上的牌子、通知和小地图不算，它们各有各的按键
-  const wants = () => busy() || bk.on || ov.on || phone.isOpen || devOpen || !!W.overlay || !!inBox();
+  const wants = () => busy() || bk.on || ov.on || phone.isOpen || terminal.isOpen || devOpen || !!W.overlay || !!inBox();
   // 点了界面外面的画面：收起来接着走。提问也一样，选过的都留着，回来接着答；看台上的输出内容时，点哪件就是哪件
   bus.on('ui:back', e => {
     if (W.tape && (rep.on || cur) && !menu.on && !paper.on) W.tape.tap(); else if (menu.on) setMenu(false); else if (paper.on) shutPaper(); else if (rep.on) { if (W.ut - rep.at >= GUARD) shutRep(); } else if (cur) { if (!cur.A.shut && W.ut - cur.A.at >= GUARD) putOff(); }
@@ -1023,7 +1026,9 @@ export async function init() {
       return MOVE.test(c) || c === 'KeyR';
     }
     if (c === 'KeyH' && !e.repeat) { phone.toggle(); return true; }
+    if (c === 'KeyK' && !e.repeat) { terminal.toggle(); return true; }
     if (phone.isOpen && c === 'Escape') { if (!e.repeat) phone.open(false); return true; }
+    if (terminal.isOpen && c === 'Escape') { if (!e.repeat) terminal.open(false); return true; }
     if (devOpen && !ov.on && c === 'Escape') { if (!e.repeat) dev({ open: false }); return true; }      // 有界面先关界面
     if (ov.on && (c === 'Escape' || (ov.pin && c === 'KeyE'))) { if (!e.repeat) setOver(false); return true; }
     if (ov.on && digit) { e.preventDefault(); if (!e.repeat) goSes(D.sessions.filter((x, i) => i === digit - 1 && !x.off)[0]?.id); return true; }
@@ -1033,9 +1038,10 @@ export async function init() {
     if (c === 'Backquote' && !e.repeat && groups.length && !W.watch) { flip(); return true; }
     return false;
   }
-  const inBox = () => { const a = document.activeElement; return a && (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT' || a.isContentEditable) ? a : null; };
+  const inBox = () => { const a = document.activeElement; if (!a) return null; if (a.closest?.('.termside')) return a; return (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT' || a.isContentEditable) ? a : null; };
   let warming = false;                                                          // 开门前正在彩排：按什么键都不算数（F5 这些除外），不然会按到假会话、假菜单上
   addEventListener('keydown', e => {
+    if (document.activeElement?.closest?.('.termside')) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (warming) { if (!/^F\d/.test(e.key)) e.preventDefault(); e.stopImmediatePropagation(); return; }
     if (W.overlay) { e.stopImmediatePropagation(); if (e.key === 'Escape') { e.preventDefault(); W.overlay(); } else if (e.code === 'KeyP' && !e.repeat) { W.overlay(); bus.emit('privacy', true); } else clipKey(root.querySelector('.zm video,.zm audio'), e); return; }   // 预览开着：Esc 只收预览，P 是收起再遮上，别的键谁都收不到
@@ -1091,8 +1097,8 @@ export async function init() {
   fit(); drawDev(); meter({ state: 'unknown' }); show(nMt, false);               // 数据来之前两块牌子都先不出现
   return {
     session, todo, meter: o => { meter(o); show(nMt, !!o); }, sub, ask, talk, closeAsk, half, regain, undone, tidy, hold: () => { if (cur?.kind !== 'ask' || cur.A.shut || cur.A.edit) return false; putOff(); return true; }, makeWay, clear, wait, pop, deliver, toast, tip: (id, t) => { if (TIP[id] !== t) { TIP[id] = t; shown = null; } }, clearToasts: title => { for (const t of [...toasts]) if (title ? t.title === title : !t.mine) drop(t, true); }, back, privacy, hint, banner, dev, demoNote,
-    overview, state: overview, phone: (on = true, nextTab, opts) => phone.open(on, nextTab, opts), menu: (on = true, page) => { setMenu(!!on, page); return menu.on === !!on; }, linked: done => { if (!menu.on || menu.page !== 'link') return false; done ? setMenu(false) : drawMenu(); return true; }, map: (on = true) => setMap(!!on), showOverview: (on = true) => setOver(!!on, !!on), paper: (text, title, copy, cut, dir) => openPaper({ text, title, copy, cut, dir }), log: openLog, logged: rows => { if (rows && paper.was) paper.was.rows = rows; for (const v of [paper.log, rep.log]) if (v) { if (rows) v.rows = rows; v.stale = true; } }, auto, zoom, markdown,
-    warm, room: () => (rep.on && size !== 's' ? nRep.offsetLeft / innerWidth / 2 : null),      // 说话的窗口占着右边：她的脸该落在画面多靠左的地方
+    overview, state: overview, phone: (on = true, nextTab, opts) => phone.open(on, nextTab, opts), terminal: (on = true, opts) => terminal.open(on, opts), menu: (on = true, page) => { setMenu(!!on, page); return menu.on === !!on; }, linked: done => { if (!menu.on || menu.page !== 'link') return false; done ? setMenu(false) : drawMenu(); return true; }, map: (on = true) => setMap(!!on), showOverview: (on = true) => setOver(!!on, !!on), paper: (text, title, copy, cut, dir) => openPaper({ text, title, copy, cut, dir }), log: openLog, logged: rows => { if (rows && paper.was) paper.was.rows = rows; for (const v of [paper.log, rep.log]) if (v) { if (rows) v.rows = rows; v.stale = true; } }, auto, zoom, markdown,
+    warm, room: () => (rep.on && size !== 's' ? nRep.offsetLeft / innerWidth / 2 : terminal.isOpen && size !== 's' ? (innerWidth - terminal.width) / innerWidth / 2 : null),      // 说话的窗口占着右边：她的脸该落在画面多靠左的地方
     get busy() { return busy(); }, get talking() { return rep.on; }, get writing() { return rep.on ? inkBox()?.value ?? rep.text : ''; }, get away() { return paper.on || ov.on || menu.on || goods.on || !!W.overlay; }, get asking() { return cur?.kind === 'ask'; }, get pending() { return !!later; },
     update(dt = 0) {
       for (const ty of typers.values()) { const t = W.t - ty.t0; if (t >= ty.total) { ty.end(); continue; } let n = Math.max(0, ty.n); while (n < ty.s.length && ty.at[n] <= t) n++; ty.draw(n); }
