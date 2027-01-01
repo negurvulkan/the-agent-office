@@ -1,0 +1,183 @@
+/**
+ * Multi-provider watcher for The Agent Office.
+ * Polls Antigravity, Claude Code, Codex CLI, and OpenCode sessions concurrently,
+ * assigns stable skyscraper floors (2. OG+), and merges live hook sessions.
+ */
+
+import { basename } from 'node:path';
+import { AntigravityProvider } from './providers/antigravity.mjs';
+import { buildCanonicalHistoryBundle } from './providers/base.mjs';
+import { ClaudeProvider } from './providers/claude.mjs';
+import { CodexProvider } from './providers/codex.mjs';
+import { OpenCodeProvider } from './providers/opencode.mjs';
+import { detectInstalledProviders, getProvider, normalizeSessionId } from './providers/registry.mjs';
+
+export class MultiProviderWatcher {
+  constructor({ onEvents, onSessionActive }) {
+    this.onEvents = onEvents;
+    this.onSessionActive = onSessionActive;
+    this.providers = {
+      antigravity: new AntigravityProvider(),
+      claude: new ClaudeProvider(),
+      codex: new CodexProvider(),
+      opencode: new OpenCodeProvider(),
+    };
+    this.sessions = new Map(); // canonicalId -> state
+    this.floorMap = new Map(); // canonicalId -> floor number (>= 2)
+    this.nextFloor = 2;
+    this.timer = null;
+    this.scanning = false;
+  }
+
+  assignFloor(id) {
+    const existing = this.floorMap.get(id);
+    if (existing != null) return existing;
+    const floor = this.nextFloor++;
+    this.floorMap.set(id, floor);
+    return floor;
+  }
+
+  start() {
+    this.scan();
+    this.timer = setInterval(() => this.scan(), 600);
+  }
+
+  stop() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  markHookActive(rawSessionId, hintProvider = 'antigravity', meta = {}) {
+    const { id, rawId, provider } = normalizeSessionId(rawSessionId, hintProvider);
+    this.providers[provider.id]?.markHookActive?.(id);
+
+    let state = this.sessions.get(id);
+    if (!state) {
+      state = {
+        id,
+        rawId,
+        provider: provider.id,
+        providerLabel: provider.name,
+        providerShort: provider.short,
+        accent: provider.accent,
+        layout: provider.layout,
+        canReply: provider.canReply,
+        floor: this.assignFloor(id),
+        root: meta.root || '',
+        title: meta.title || (meta.root ? basename(meta.root) : provider.name),
+        model: meta.model || '',
+        lastTimestamp: Date.now(),
+        status: meta.status || 'busy',
+      };
+      this.sessions.set(id, state);
+    } else {
+      state.lastTimestamp = Date.now();
+      if (meta.root) state.root = meta.root;
+      if (meta.title) state.title = meta.title;
+      if (meta.model) state.model = meta.model;
+      if (meta.status) state.status = meta.status;
+    }
+    return state;
+  }
+
+  async scan() {
+    if (this.scanning) return;
+    this.scanning = true;
+    try {
+      const hooks = {
+        assignFloor: (id) => this.assignFloor(id),
+        onSessionActive: (state) => {
+          this.sessions.set(state.id, state);
+          this.onSessionActive(state.id, state);
+        },
+        onEvents: (state, events) => {
+          this.sessions.set(state.id, state);
+          this.onEvents(state.id, events, state);
+        },
+      };
+
+      this.providers.antigravity.scan(hooks);
+      this.providers.claude.scan(hooks);
+      this.providers.codex.scan(hooks);
+      await this.providers.opencode.scan(hooks);
+    } finally {
+      this.scanning = false;
+    }
+  }
+
+  getSessionMeta(rawOrCanonicalId, hintProvider = 'antigravity') {
+    const { id, provider } = normalizeSessionId(rawOrCanonicalId, hintProvider);
+    const s = this.sessions.get(id);
+    if (s) return s;
+    return {
+      id,
+      provider: provider.id,
+      providerLabel: provider.name,
+      providerShort: provider.short,
+      accent: provider.accent,
+      layout: provider.layout,
+      canReply: provider.canReply,
+      floor: this.assignFloor(id),
+      root: '',
+      title: provider.name,
+      model: '',
+      lastTimestamp: Date.now(),
+      status: 'idle',
+    };
+  }
+
+  async getHistoryRows(sessionId) {
+    const { id, provider } = normalizeSessionId(sessionId);
+    const adapter = this.providers[provider.id];
+    const rows = await adapter?.getHistoryRows?.(id);
+    if (rows) return rows;
+
+    const meta = this.getSessionMeta(id, provider.id);
+    return buildCanonicalHistoryBundle({
+      id: meta.id,
+      providerId: meta.provider,
+      floor: meta.floor,
+      title: meta.title,
+      root: meta.root,
+      model: meta.model,
+      status: meta.status,
+      canReply: meta.canReply,
+      rows: [],
+    });
+  }
+
+  getSessionShelf() {
+    const list = [...this.sessions.values()].sort((a, b) => b.lastTimestamp - a.lastTimestamp);
+    return list.map((s) => ({
+      app: s.id,
+      id: s.id,
+      provider: s.provider,
+      providerLabel: s.providerLabel,
+      providerShort: s.providerShort,
+      accent: s.accent,
+      layout: s.layout,
+      floor: s.floor,
+      canReply: s.canReply,
+      model: s.model || '',
+      status: s.status || 'idle',
+      title: s.title || (s.root ? basename(s.root) : s.providerLabel),
+      root: s.root || '',
+      lastTimestamp: s.lastTimestamp || 0,
+    }));
+  }
+
+  getProviderSummary() {
+    const counts = new Map();
+    for (const s of this.sessions.values()) {
+      counts.set(s.provider, (counts.get(s.provider) ?? 0) + 1);
+    }
+    return detectInstalledProviders().map((p) => ({
+      ...p,
+      sessions: counts.get(p.id) ?? 0,
+    }));
+  }
+}
+
+export { getProvider, normalizeSessionId };

@@ -1,0 +1,12 @@
+{
+  "name": "anti-office",
+  "displayName": "Anti-Office",
+  "version": "0.1.0",
+  "description": "3D virtual office visualization for Antigravity — watches live sessions, tools, subagents, to-do boards, and outputs in real time.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Launch the Anti-Office 3D window and check connection status",
+    "Verify that Anti-Office hooks are active for this workspace",
+    "Troubleshoot why a session is not appearing in Anti-Office"
+  ]
+}

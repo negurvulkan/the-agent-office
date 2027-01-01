@@ -1,0 +1,19 @@
+{
+  "name": "the-agent-office",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The Agent Office — Multi-provider 3D AI agent skyscraper with elevator & virtual smartphone UI (Antigravity, Claude Code, Codex CLI, OpenCode)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "the-agent-office": "./host/server.mjs"
+  },
+  "scripts": {
+    "start": "node ./host/server.mjs",
+    "headless": "node ./host/server.mjs --no-window",
+    "test": "node --test ./tests/*.test.mjs"
+  }
+}

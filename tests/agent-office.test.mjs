@@ -1,0 +1,196 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+import {
+  getProvider,
+  normalizeSessionId,
+  PROVIDERS,
+} from '../host/providers/registry.mjs';
+import { buildCanonicalHistoryBundle, canonicalizeTool } from '../host/providers/base.mjs';
+import { summarizeClaudeEntries, ClaudeProvider } from '../host/providers/claude.mjs';
+import { summarizeCodexEntries, CodexProvider } from '../host/providers/codex.mjs';
+import { OpenCodeProvider } from '../host/providers/opencode.mjs';
+import { MultiProviderWatcher } from '../host/watcher.mjs';
+import { createHostServer } from '../host/server.mjs';
+
+test('provider registry normalizes prefixed and unprefixed session IDs cleanly', () => {
+  assert.equal(getProvider('cc').id, 'claude');
+  assert.equal(getProvider('cx').id, 'codex');
+  assert.equal(getProvider('oc').id, 'opencode');
+  assert.equal(getProvider('unknown').id, 'antigravity');
+
+  const n1 = normalizeSessionId('abc-123', 'claude');
+  assert.equal(n1.id, 'cc_abc-123');
+  assert.equal(n1.provider.id, 'claude');
+
+  const n2 = normalizeSessionId('cx_rollout_1', 'antigravity');
+  assert.equal(n2.id, 'cx_rollout_1');
+  assert.equal(n2.provider.id, 'codex');
+
+  assert.equal(Object.keys(PROVIDERS).length, 4);
+});
+
+test('canonicalizeTool unifies Antigravity, Claude, Codex, and OpenCode tool names', () => {
+  assert.equal(canonicalizeTool('exec_command', { command: ['npm', 'test'] })[0], 'Bash');
+  assert.equal(canonicalizeTool('exec_command', { command: ['npm', 'test'] })[1].command, 'npm test');
+  assert.equal(canonicalizeTool('apply_patch', { file_path: 'a.js', patch: '+ok' })[0], 'Edit');
+  assert.equal(canonicalizeTool('view_file', { AbsolutePath: '/tmp/x.js' })[1].file_path, '/tmp/x.js');
+});
+
+test('ClaudeProvider summarizes and parses Claude Code JSONL transcripts', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'tao-claude-'));
+  try {
+    const file = join(tmpDir, 'sess1.jsonl');
+    const lines = [
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2027-01-01T12:00:00Z',
+        cwd: '/Users/dev/my-app',
+        message: { role: 'user', content: 'Fix login bug' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2027-01-01T12:00:05Z',
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1500 },
+          content: [
+            { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'src/auth.ts' } },
+            { type: 'text', text: 'Fixed the bug in auth.ts.' },
+          ],
+        },
+      }),
+    ];
+    writeFileSync(file, lines.join('\n') + '\n', 'utf8');
+
+    const entries = lines.map((l) => JSON.parse(l));
+    const meta = summarizeClaudeEntries(entries, 'sess1');
+    assert.equal(meta.title, 'Fix login bug');
+    assert.equal(meta.root, '/Users/dev/my-app');
+    assert.equal(meta.model, 'claude-sonnet-4-5');
+
+    const prov = new ClaudeProvider();
+    prov.sessions.set('cc_sess1', {
+      id: 'cc_sess1',
+      rawId: 'sess1',
+      provider: 'claude',
+      floor: 3,
+      transcriptPath: file,
+      ...meta,
+    });
+    const bundle = prov.getHistoryRows('cc_sess1');
+    assert.equal(bundle[0].d.provider, 'claude');
+    assert.equal(bundle[0].d.floor, 3);
+    assert.equal(bundle[1].d.rows.length, 3);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CodexProvider summarizes and translates Codex JSONL sessions', () => {
+  const entries = [
+    { type: 'session_meta', timestamp: '2027-01-01T12:10:00Z', payload: { cwd: '/tmp/codex-proj', model: 'gpt-5-codex', aiTitle: 'Refactor parser' } },
+    { type: 'event_msg', timestamp: '2027-01-01T12:10:02Z', payload: { type: 'user_message', message: 'Refactor parser cleanly' } },
+    { type: 'event_msg', timestamp: '2027-01-01T12:10:05Z', payload: { type: 'exec_approval_request', call_id: 'c1', command: ['npm', 'test'] } },
+  ];
+  const summary = summarizeCodexEntries(entries, 'rollout_1');
+  assert.equal(summary.title, 'Refactor parser');
+  assert.equal(summary.model, 'gpt-5-codex');
+  assert.equal(summary.status, 'wait');
+
+  const prov = new CodexProvider();
+  const events = [];
+  const state = { id: 'cx_rollout_1', emittedModel: '', toolMap: new Map(), stepCounter: 0 };
+  for (const e of entries) prov.translateEntry(state, e, events, false);
+  assert.ok(events.some((ev) => ev.e === 'session.model' && ev.d.model === 'gpt-5-codex'));
+  assert.ok(events.some((ev) => ev.e === 'permit' && ev.d.what === 'npm test'));
+});
+
+test('OpenCodeProvider reads SQLite session, message, and part tables cleanly', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'tao-oc-'));
+  const prevEnv = process.env.OPENCODE_DATA;
+  process.env.OPENCODE_DATA = tmpDir;
+  try {
+    const db = new DatabaseSync(join(tmpDir, 'opencode.db'));
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+    `);
+    const now = Date.now();
+    db.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?)').run('ses_oc_1', 'Build API', '/tmp/api', now - 1000, now);
+    db.prepare('INSERT INTO message VALUES (?, ?, ?)').run('msg_1', 'ses_oc_1', JSON.stringify({ role: 'user' }));
+    db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('prt_1', 'msg_1', 'ses_oc_1', JSON.stringify({ type: 'text', text: 'Create REST endpoint' }), now - 500);
+    db.prepare('INSERT INTO message VALUES (?, ?, ?)').run('msg_2', 'ses_oc_1', JSON.stringify({ role: 'assistant', providerID: 'anthropic', modelID: 'claude-sonnet-4-5' }));
+    db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('prt_2', 'msg_2', 'ses_oc_1', JSON.stringify({ type: 'text', text: 'Endpoint created.' }), now);
+    db.close();
+
+    const prov = new OpenCodeProvider();
+    const active = [];
+    await prov.scan({
+      assignFloor: () => 5,
+      onSessionActive: (s) => active.push(s),
+      onEvents: () => {},
+    });
+    assert.equal(active.length, 1);
+    assert.equal(active[0].id, 'oc_ses_oc_1');
+    assert.equal(active[0].floor, 5);
+    assert.equal(active[0].model, 'anthropic/claude-sonnet-4-5');
+
+    const bundle = await prov.getHistoryRows('oc_ses_oc_1');
+    assert.equal(bundle[0].d.provider, 'opencode');
+    assert.equal(bundle[1].d.rows.length, 2);
+  } finally {
+    if (prevEnv === undefined) delete process.env.OPENCODE_DATA;
+    else process.env.OPENCODE_DATA = prevEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('MultiProviderWatcher assigns persistent skyscraper floors across hooks and providers', () => {
+  const watcher = new MultiProviderWatcher({ onEvents: () => {}, onSessionActive: () => {} });
+  const ag = watcher.markHookActive('conv_1', 'antigravity', { title: 'AG Task' });
+  const cc = watcher.markHookActive('sess_2', 'claude', { title: 'Claude Task' });
+  const cx = watcher.markHookActive('roll_3', 'codex', { title: 'Codex Task' });
+
+  assert.equal(ag.id, 'ag_conv_1');
+  assert.equal(ag.floor, 2);
+  assert.equal(cc.floor, 3);
+  assert.equal(cx.floor, 4);
+
+  // Subsequent updates preserve assigned floor
+  const ccAgain = watcher.markHookActive('sess_2', 'claude', { title: 'Updated' });
+  assert.equal(ccAgain.floor, 3);
+});
+
+test('server serves /providers, /sessions, and /src/phone.js safely', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'tao-srv-'));
+  const host = createHostServer({ home: tmpHome, port: 0, quiet: true });
+  const info = await host.start();
+  try {
+    const base = `http://127.0.0.1:${info.port}`;
+    const enterRes = await fetch(`${base}/enter`, { method: 'POST', body: info.ticket });
+    const cookie = enterRes.headers.get('set-cookie').split(';')[0];
+
+    const provRes = await fetch(`${base}/providers`, { headers: { Cookie: cookie } });
+    assert.equal(provRes.status, 200);
+    const provs = await provRes.json();
+    assert.deepEqual(provs.map((p) => p.id), ['antigravity', 'claude', 'codex', 'opencode']);
+
+    const sesRes = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } });
+    assert.equal(sesRes.status, 200);
+    assert.ok(Array.isArray(await sesRes.json()));
+
+    const phoneJs = await fetch(`${base}/src/phone.js`, { headers: { Cookie: cookie } });
+    assert.equal(phoneJs.status, 200);
+  } finally {
+    await host.stop();
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

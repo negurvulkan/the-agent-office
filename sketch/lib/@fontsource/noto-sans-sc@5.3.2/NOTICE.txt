@@ -1,0 +1,4 @@
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+
+This is the copyright line of the font's own license (SIL Open Font License 1.1, https://github.com/google/fonts/blob/main/ofl/notosanssc/OFL.txt).
+The LICENSE file next to this one is the copy that ships with the fontsource package. It has the full license text but leaves this line out.
