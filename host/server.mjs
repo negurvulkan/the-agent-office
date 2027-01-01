@@ -30,6 +30,7 @@ import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MultiProviderWatcher, normalizeSessionId } from './watcher.mjs';
+import { launchSession, pickFolderDialog } from './launcher.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -156,6 +157,12 @@ export function createHostServer(options = {}) {
       if (pages.size === 0 || events.length === 0) return;
       const chunk = events.map((ev) => `${id}\t${JSON.stringify(ev)}\n`).join('');
       broadcast(chunk);
+    },
+    onPendingReplaced(oldId, newId) {
+      rooms.delete(oldId);
+      broadcast(`\t${JSON.stringify({ off: oldId, why: 'end' })}\n`);
+      getRoom(newId, false);
+      sendReplay(newId);
     },
   });
 
@@ -664,6 +671,64 @@ export function createHostServer(options = {}) {
         const shelf = watcher.getSessionShelf();
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(shelf));
+        return;
+      }
+
+      if (pathname === '/sessions/new' && req.method === 'POST') {
+        const body = await readBody(req, 32 * 1024);
+        let payload = {};
+        try {
+          payload = JSON.parse(body || '{}');
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
+          return;
+        }
+        const launchOpts = {
+          provider: payload.provider || 'antigravity',
+          cwd: payload.cwd || '',
+          prompt: payload.prompt || '',
+        };
+        if (options.launchRunner) launchOpts.runner = options.launchRunner;
+        if (options.checkProviderBinary) launchOpts.checkFn = options.checkProviderBinary;
+
+        const result = launchSession(launchOpts);
+        if (!result.ok) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(result));
+          return;
+        }
+
+        const pending = watcher.createPendingOffice({
+          provider: result.provider,
+          cwd: result.cwd,
+          title: payload.title || '',
+          prompt: payload.prompt || '',
+        });
+        getRoom(pending.id, false);
+        await sendReplay(pending.id);
+
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          ok: true,
+          id: pending.id,
+          floor: pending.floor,
+          provider: pending.provider,
+          providerLabel: pending.providerLabel,
+          providerShort: pending.providerShort,
+          accent: pending.accent,
+          title: pending.title,
+          cwd: pending.root,
+          command: result.command,
+          clipboardCopied: result.clipboardCopied,
+        }));
+        return;
+      }
+
+      if (pathname === '/pick-dir' && req.method === 'POST') {
+        const picked = options.pickFolder ? options.pickFolder() : pickFolderDialog();
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(picked));
         return;
       }
 

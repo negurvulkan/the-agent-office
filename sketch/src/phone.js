@@ -18,6 +18,12 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
 
   let open = false;
   let tab = 'floors'; // 'floors' | 'inbox' | 'providers'
+  let creatorOpen = false;
+  let creatorProvider = 'antigravity';
+  let creatorCwd = '';
+  let creatorPrompt = '';
+  let creatorBusy = false;
+  let creatorError = '';
   let sessions = [];
   let hereId = null;
   let providers = null;
@@ -78,9 +84,48 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
       </button>`;
   }
 
+  function renderCreator() {
+    const provList = providers ?? [
+      { id: 'antigravity', short: 'AG', name: 'Antigravity', accent: '#FC8416', cliInstalled: true },
+      { id: 'claude', short: 'CC', name: 'Claude Code', accent: '#D97757', cliInstalled: !W.watch },
+      { id: 'codex', short: 'CX', name: 'Codex CLI', accent: '#10A37F', cliInstalled: !W.watch },
+      { id: 'opencode', short: 'OC', name: 'OpenCode', accent: '#6366F1', cliInstalled: !W.watch },
+    ];
+    const roots = [...new Set(sessions.map(s => s.root).filter(Boolean))];
+    const defaultCwd = creatorCwd || currentSession()?.root || roots[0] || '';
+    const nextFloor = Math.max(1, ...sessions.map(s => s.floor ?? 2)) + 1;
+
+    return `<form class="ph-create" data-ph="create-form">
+      <div class="ph-create-hd">
+        <b>🛗 ${t(`Neues Büro einrichten (${nextFloor}. OG)`, `Set up new office (Floor ${nextFloor})`, `新建办公室（${nextFloor} 楼）`)}</b>
+        <button type="button" class="ph-btn" data-ph="toggle-create">${t('Schließen', 'Cancel', '取消')}</button>
+      </div>
+      <div class="ph-prov-grid">
+        ${provList.map(p => `<button type="button" class="ph-prov-opt${creatorProvider === p.id ? ' on' : ''}${p.cliInstalled === false ? ' miss' : ''}" data-ph="pick-prov" data-id="${esc(p.id)}" style="--prov:${esc(p.accent || '#FC8416')}">
+          <span>${esc(p.short)} · ${esc(p.name)}</span>
+          ${p.cliInstalled === false ? `<small>${t('nicht inst.', 'missing', '未安装')}</small>` : ''}
+        </button>`).join('')}
+      </div>
+      <label class="ph-lbl">${t('Projektordner', 'Project folder', '项目目录')}</label>
+      <div class="ph-compose-row">
+        <input type="text" class="ph-in ph-cwd" list="ph-roots" value="${esc(defaultCwd)}" placeholder="/Users/.../projekt" autocomplete="off" spellcheck="false">
+        ${W.watch ? `<button type="button" class="ph-btn" data-ph="pick-dir" title="${t('Ordner wählen', 'Choose folder', '选择目录')}">📁</button>` : ''}
+      </div>
+      <datalist id="ph-roots">${roots.map(r => `<option value="${esc(r)}">`).join('')}</datalist>
+      <label class="ph-lbl">${t('Erste Aufgabe / Titel (optional)', 'Initial task / title (optional)', '首条任务 / 标题（可选）')}</label>
+      <input type="text" class="ph-in ph-prompt" maxlength="1000" value="${esc(creatorPrompt)}" placeholder="${t('z. B. Tests reparieren oder leer lassen…', 'e.g. Fix failing tests or leave blank…', '例如：修复测试或留空…')}" autocomplete="off" spellcheck="false">
+      ${creatorError ? `<div class="ph-err">${esc(creatorError)}</div>` : ''}
+      <button type="submit" class="ph-btn hot"${creatorBusy ? ' disabled' : ''}>${creatorBusy ? t('Büro wird gestartet…', 'Launching office…', '正在启动办公室…') : t(`Büro starten & ins ${nextFloor}. OG fahren`, `Launch & ride to Floor ${nextFloor}`, `启动并乘电梯前往 ${nextFloor} 楼`)}</button>
+    </form>`;
+  }
+
   function renderFloors() {
+    const headerBar = `<div class="ph-floors-bar">
+      <button type="button" class="ph-btn hot ph-add-btn" data-ph="toggle-create">${creatorOpen ? t('− Abbrechen', '− Cancel', '− 取消') : t('+ Neues Büro über Fahrstuhl', '+ New office via elevator', '+ 通过电梯新建办公室')}</button>
+    </div>`;
+    const creatorHtml = creatorOpen ? renderCreator() : '';
     if (!sessions.length) {
-      return `<div class="ph-empty">${t('Noch keine aktiven Sessions erkannt. Öffne Antigravity, Claude Code, Codex oder OpenCode.', 'No active sessions detected yet. Start Antigravity, Claude Code, Codex, or OpenCode.', '暂未检测到活跃会话，请启动 Antigravity、Claude Code、Codex 或 OpenCode。')}</div>`;
+      return `${headerBar}${creatorHtml}<div class="ph-empty">${t('Noch keine aktiven Sessions erkannt. Öffne ein Büro über den Button oben oder starte Antigravity, Claude Code, Codex oder OpenCode.', 'No active sessions detected yet. Create one above or start Antigravity, Claude Code, Codex, or OpenCode.', '暂未检测到活跃会话，可在上方新建办公室，或启动 Antigravity、Claude Code、Codex 或 OpenCode。')}</div>`;
     }
     const sorted = [...sessions].sort((a, b) => {
       if (!!a.here !== !!b.here) return a.here ? -1 : 1;
@@ -90,7 +135,7 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
       return (a.floor ?? 2) - (b.floor ?? 2);
     });
 
-    return sorted.map(s => {
+    const cards = sorted.map(s => {
       const k = stateOf(s.state);
       const accent = s.accent || '#FC8416';
       const floor = s.floor ?? 2;
@@ -113,6 +158,7 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
         </div>
       </div>`;
     }).join('');
+    return `${headerBar}${creatorHtml}${cards}`;
   }
 
   function renderInbox() {
@@ -189,7 +235,12 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
     const body = tab === 'inbox' ? renderInbox() : tab === 'providers' ? renderProviders() : renderFloors();
 
     const focusWasInput = nPhone.querySelector('.ph-in') === document.activeElement;
-    const draftVal = nPhone.querySelector('.ph-in')?.value ?? '';
+    const focusCls = document.activeElement?.className ?? '';
+    const draftVal = nPhone.querySelector('.ph-compose .ph-in')?.value ?? '';
+    const cwdInput = nPhone.querySelector('.ph-cwd');
+    const promptInput = nPhone.querySelector('.ph-prompt');
+    if (cwdInput) creatorCwd = cwdInput.value;
+    if (promptInput) creatorPrompt = promptInput.value;
 
     nPhone.innerHTML = `
       <div class="ph-shell" style="--prov:${esc(accent)}">
@@ -206,9 +257,13 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
         <div class="ph-body">${body}</div>
       </div>`;
 
-    const ni = nPhone.querySelector('.ph-in');
+    const ni = nPhone.querySelector('.ph-compose .ph-in');
     if (ni && draftVal) ni.value = draftVal;
-    if (ni && focusWasInput) ni.focus();
+    if (focusWasInput) {
+      if (focusCls.includes('ph-cwd')) nPhone.querySelector('.ph-cwd')?.focus();
+      else if (focusCls.includes('ph-prompt')) nPhone.querySelector('.ph-prompt')?.focus();
+      else ni?.focus();
+    }
   }
 
   async function loadProviders() {
@@ -223,16 +278,17 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
     }
   }
 
-  function setOpen(v, nextTab) {
+  function setOpen(v, nextTab, opts = {}) {
     open = !!v;
     if (nextTab) tab = nextTab;
+    if (opts.creator !== undefined) creatorOpen = !!opts.creator;
     if (open) {
       latestAlert = null;
       if (tab === 'inbox') {
         unread = 0;
         for (const m of inbox) m.read = true;
       }
-      if (tab === 'providers' && !providers) loadProviders();
+      if ((tab === 'providers' || (tab === 'floors' && creatorOpen)) && !providers) loadProviders();
     }
     nPhone.classList.toggle('off', !open);
     renderPhone();
@@ -283,6 +339,26 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
       W.mods.ui?.menu?.(true, 'link');
       return;
     }
+    if (act === 'toggle-create') {
+      creatorOpen = !creatorOpen;
+      creatorError = '';
+      if (creatorOpen && !providers) loadProviders();
+      return renderPhone();
+    }
+    if (act === 'pick-prov') {
+      creatorProvider = b.dataset.id || 'antigravity';
+      creatorError = '';
+      return renderPhone();
+    }
+    if (act === 'pick-dir') {
+      const r = await fetch('/pick-dir', { method: 'POST' }).then(res => (res.ok ? res.json() : null)).catch(() => null);
+      if (r?.ok && r.path) {
+        creatorCwd = r.path;
+        creatorError = '';
+        renderPhone();
+      }
+      return;
+    }
     if (act === 'refresh-providers') {
       providers = null;
       await loadProviders();
@@ -303,7 +379,59 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
     if (sel) replyTargetId = sel.value;
   };
 
-  nPhone.onsubmit = e => {
+  nPhone.onsubmit = async e => {
+    const createForm = e.target.closest('[data-ph="create-form"]');
+    if (createForm) {
+      e.preventDefault();
+      if (creatorBusy) return;
+      const cwd = createForm.querySelector('.ph-cwd')?.value?.trim() ?? '';
+      const prompt = createForm.querySelector('.ph-prompt')?.value?.trim() ?? '';
+      creatorCwd = cwd;
+      creatorPrompt = prompt;
+      creatorError = '';
+
+      if (!W.watch) {
+        creatorOpen = false;
+        creatorPrompt = '';
+        setOpen(false);
+        bus.emit('demo:new-office', { provider: creatorProvider, cwd, prompt });
+        return;
+      }
+
+      creatorBusy = true;
+      renderPhone();
+      try {
+        const res = await fetch('/sessions/new', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ provider: creatorProvider, cwd, prompt }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          creatorError = data?.error === 'binary_missing'
+            ? t(`${data.providerLabel || data.provider} (${data.binary}) ist auf diesem Rechner nicht installiert.`, `${data.providerLabel || data.provider} (${data.binary}) is not installed on this machine.`, `本机未安装 ${data.providerLabel || data.provider} (${data.binary})。`)
+            : data?.error === 'invalid_cwd'
+              ? t(`Ordner existiert nicht: ${data.cwd}`, `Folder does not exist: ${data.cwd}`, `目录不存在：${data.cwd}`)
+              : t('Büro konnte nicht gestartet werden.', 'Failed to launch new office.', '无法启动新办公室。');
+          creatorBusy = false;
+          return renderPhone();
+        }
+        creatorBusy = false;
+        creatorOpen = false;
+        creatorPrompt = '';
+        setOpen(false);
+        if (data.clipboardCopied) {
+          toast?.({ title: t('Prompt in Zwischenablage', 'Prompt copied to clipboard', '提示词已复制到剪贴板'), text: `${data.floor}. OG · ${data.providerLabel}`, safe: true, level: 'done' });
+        }
+        bus.emit('goto', data.id);
+      } catch {
+        creatorError = t('Verbindung zum Host fehlgeschlagen.', 'Failed to reach local host bridge.', '连接本地宿主失败。');
+        creatorBusy = false;
+        renderPhone();
+      }
+      return;
+    }
+
     const form = e.target.closest('[data-ph="compose"]');
     if (!form) return;
     e.preventDefault();
@@ -363,7 +491,7 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
   renderDock();
 
   return {
-    open: (v = true, nextTab) => setOpen(v, nextTab),
+    open: (v = true, nextTab, opts) => setOpen(v, nextTab, opts),
     toggle: () => setOpen(!open),
     get isOpen() { return open; },
     syncDemo(list) {

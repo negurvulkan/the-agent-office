@@ -15,6 +15,7 @@ import { summarizeCodexEntries, CodexProvider } from '../host/providers/codex.mj
 import { OpenCodeProvider } from '../host/providers/opencode.mjs';
 import { MultiProviderWatcher } from '../host/watcher.mjs';
 import { createHostServer } from '../host/server.mjs';
+import { buildLaunchCommand, launchSession, shellQuote } from '../host/launcher.mjs';
 
 test('provider registry normalizes prefixed and unprefixed session IDs cleanly', () => {
   assert.equal(getProvider('cc').id, 'claude');
@@ -192,5 +193,96 @@ test('server serves /providers, /sessions, and /src/phone.js safely', async () =
   } finally {
     await host.stop();
     rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('launcher safely quotes args, detects missing binaries, and launches mocked sessions', () => {
+  assert.equal(shellQuote("a'b"), "'a'\\''b'");
+  const claudeCmd = buildLaunchCommand({
+    providerId: 'claude',
+    cwd: '/tmp/my repo',
+    prompt: "fix 'bug'",
+    binPath: '/usr/local/bin/claude',
+  });
+  assert.equal(claudeCmd.command, "cd '/tmp/my repo' && '/usr/local/bin/claude' 'fix '\\''bug'\\'''");
+
+  const missing = launchSession({
+    provider: 'codex',
+    cwd: tmpdir(),
+    checkFn: () => ({ available: false, binary: 'codex' }),
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, 'binary_missing');
+
+  const badDir = launchSession({
+    provider: 'claude',
+    cwd: '/nonexistent/agent-office-dir-xyz',
+  });
+  assert.equal(badDir.ok, false);
+  assert.equal(badDir.error, 'invalid_cwd');
+
+  let capturedPlan = null;
+  const ok = launchSession({
+    provider: 'codex',
+    cwd: tmpdir(),
+    prompt: 'Write unit tests',
+    checkFn: () => ({ available: true, binary: '/usr/local/bin/codex' }),
+    runner: (plan) => {
+      capturedPlan = plan;
+      return { launched: true };
+    },
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.provider, 'codex');
+  assert.ok(capturedPlan?.command.includes('Write unit tests'));
+});
+
+test('MultiProviderWatcher inherits pending floor and POST /sessions/new creates a live floor', async () => {
+  const replaced = [];
+  const watcher = new MultiProviderWatcher({
+    onEvents: () => {},
+    onSessionActive: () => {},
+    onPendingReplaced: (oldId, newId) => replaced.push([oldId, newId]),
+  });
+  const pending = watcher.createPendingOffice({ provider: 'claude', cwd: '/tmp/proj-a', prompt: 'Hello' });
+  assert.equal(pending.floor, 2);
+
+  const realFloor = watcher.assignFloor('cc_real_1', 'claude', '/tmp/proj-a');
+  assert.equal(realFloor, 2);
+  assert.deepEqual(replaced, [[pending.id, 'cc_real_1']]);
+
+  const tmpHome = mkdtempSync(join(tmpdir(), 'tao-new-'));
+  const tmpProj = mkdtempSync(join(tmpdir(), 'tao-proj-'));
+  const host = createHostServer({
+    home: tmpHome,
+    port: 0,
+    quiet: true,
+    checkProviderBinary: () => ({ available: true, binary: '/usr/local/bin/claude' }),
+    launchRunner: () => ({ launched: true }),
+  });
+  const info = await host.start();
+  try {
+    const base = `http://127.0.0.1:${info.port}`;
+    const enterRes = await fetch(`${base}/enter`, { method: 'POST', body: info.ticket });
+    const cookie = enterRes.headers.get('set-cookie').split(';')[0];
+
+    const newRes = await fetch(`${base}/sessions/new`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'claude', cwd: tmpProj, prompt: 'Inspect repo' }),
+    });
+    assert.equal(newRes.status, 200);
+    const created = await newRes.json();
+    assert.equal(created.ok, true);
+    assert.equal(created.provider, 'claude');
+    assert.ok(created.floor >= 2);
+
+    const shelfRes = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } });
+    const shelf = await shelfRes.json();
+    assert.ok(shelf.some((s) => s.id === created.id && s.floor === created.floor));
+  } finally {
+    await host.stop();
+    rmSync(tmpHome, { recursive: true, force: true });
+    rmSync(tmpProj, { recursive: true, force: true });
   }
 });

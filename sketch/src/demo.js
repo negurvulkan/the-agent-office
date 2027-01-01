@@ -59,10 +59,35 @@ export async function init() {
   }
   const meter = (left, pct, reset = back) => push({ t: 'meter', ctx: { pct }, tidyAt: 0.8, five: { left: five = left ?? five, reset }, week: { left: 71, reset: zh`周五 9:00` } });
   const left = id => ((shelves[id] ?? D.SIDE[id]?.files ?? []).some(f => f.fresh !== false) ? 'new' : 'idle');
-  const list = () => { const now2 = { s1: waiting.s1 ? 'wait' : halted ? { interrupt: 'stop', limit: 'out', rest: 'idle' }[halted.why] ?? 'fail' : stage === 'end' ? left('s1') : 'busy', s2: waiting.s2 ? 'wait' : login ? 'idle' : 'busy' }; return D.SESSIONS.map(s => ({ ...s, state: now2[s.id] ?? left(s.id), here: s.id === cid })); };      // 正在看的这个是什么状态，由导演自己算
+  const CUSTOM = new Map();
+  let customSeq = 0;
+  const allDemoSessions = () => [...D.SESSIONS, ...CUSTOM.values()];
+  const list = () => {
+    const now2 = { s1: waiting.s1 ? 'wait' : halted ? { interrupt: 'stop', limit: 'out', rest: 'idle' }[halted.why] ?? 'fail' : stage === 'end' ? left('s1') : 'busy', s2: waiting.s2 ? 'wait' : login ? 'idle' : 'busy' };
+    return allDemoSessions().map((s, idx) => ({
+      ...s,
+      floor: s.floor ?? idx + 2,
+      state: now2[s.id] ?? CUSTOM.get(s.id)?.state ?? left(s.id),
+      here: s.id === cid,
+    }));
+  };
   function base(id = 's1') {
-    cid = id; if (id === 'replay') return; push({ t: 'link', on: true }); push({ t: 'session', id, title: D.SESSIONS.find(x => x.id === id).title, name: ROOM[id][0] });
-    push({ t: 'sessions', list: list() }); meter(null, ROOM[id][1]);
+    cid = id; if (id === 'replay') return;
+    const item = allDemoSessions().find(x => x.id === id) ?? { title: id };
+    const meta = CUSTOM.get(id);
+    const floorNum = meta?.floor ?? (allDemoSessions().findIndex(x => x.id === id) + 2 || 2);
+    const provInfo = meta
+      ? { provider: meta.provider, providerLabel: meta.providerLabel, providerShort: meta.providerShort, accent: meta.accent, floor: floorNum, model: '' }
+      : id === 's2'
+        ? { provider: 'claude', providerLabel: 'Claude Code', providerShort: 'CC', accent: '#D97757', floor: 3, model: '' }
+        : id === 's3'
+          ? { provider: 'codex', providerLabel: 'Codex CLI', providerShort: 'CX', accent: '#10A37F', floor: 4, model: '' }
+          : { provider: 'antigravity', providerLabel: 'Antigravity', providerShort: 'AG', accent: '#FC8416', floor: 2, model: '' };
+    W.setSessionContext?.(provInfo);
+    m.room?.setFloor?.(floorNum, provInfo);
+    m.city?.setFloor?.(floorNum);
+    push({ t: 'link', on: true }); push({ t: 'session', id, title: item.title, name: ROOM[id]?.[0] ?? meta?.folder ?? 'workspace' });
+    push({ t: 'sessions', list: list() }); meter(null, ROOM[id]?.[1] ?? 0.12);
   }
   const todos = (n, also) => push({ t: 'todo', items: D.TODO.map((text, i) => ({ text, status: i < n ? 'done' : i === n || i === also ? 'doing' : 'todo' })) });
 
@@ -246,10 +271,53 @@ export async function init() {
   const wake = () => hold(false);                                             // 暂停着点了别的：先接着走，不然看着像按钮坏了
   const stir = e => { if (paused && !e.target?.closest?.('#ui .dev') && !/^(Key[BMNP]|Tab|Escape|Backquote|Shift|Control|Alt|Meta|F\d)/.test(e.code ?? '')) { wake(); panel(); } };
   for (const n of ['pointerdown', 'keydown', 'keyup']) addEventListener(n, stir, true);      // 界面会截住按下，截不住松开：按 R 去答题，松手也能把暂停解开
-  const jump = (id, home = false) => { wake(); return swap(() => {
-    const S = dir().S; if (id === cid) return; if (cid === 's1') for (const f of S.files) if (put.has(f.path)) put.get(f.path).fresh = f.fresh; if (S.files.length && (cid !== 's1' || stage === 'end')) shelves[cid] = S.files; if (cid === 's1' && S.stop) halted = S.stop; came = home || cid === 'replay' ? null : cid; ui('clearToasts');
-    play({ s1: c => migrate(c, 'back'), s2: SC.login }[id] ?? side(id), { swap: true, id, drop: solo }); panel();      // 单独一段走开了没人接着演，它的后台任务不留着空转
-  }); };
+  const jump = (id, home = false) => {
+    wake();
+    const curList = list();
+    const fromFloor = curList.find(s => s.id === cid)?.floor ?? W.sessionFloor ?? 2;
+    const toMeta = curList.find(s => s.id === id);
+    const toFloor = toMeta?.floor ?? 2;
+    const provInfo = toMeta ? { fromFloor, floor: toFloor, providerLabel: toMeta.providerLabel || 'Office', providerShort: toMeta.providerShort || 'AG', accent: toMeta.accent || '#FC8416' } : null;
+    if (provInfo) m.room?.travelLift?.(fromFloor, toFloor, provInfo);
+    return swap(() => {
+      const S = dir().S; if (id === cid) return; if (cid === 's1') for (const f of S.files) if (put.has(f.path)) put.get(f.path).fresh = f.fresh; if (S.files.length && (cid !== 's1' || stage === 'end')) shelves[cid] = S.files; if (cid === 's1' && S.stop) halted = S.stop; came = home || cid === 'replay' ? null : cid; ui('clearToasts');
+      const custom = CUSTOM.get(id);
+      const runner = custom
+        ? async c => {
+            if (custom.prompt) push({ t: 'history', rows: [{ who: 'you', ago: 0, text: custom.prompt }, { who: 'claude', text: zh`Büro im ${custom.floor}. OG (${custom.providerLabel}) ist bereit.` }] });
+            else push({ t: 'done', recap: [zh`Neues Büro im ${custom.floor}. OG (${custom.providerLabel}) eingerichtet.`], files: [], seen: true });
+          }
+        : { s1: c => migrate(c, 'back'), s2: SC.login }[id] ?? side(id);
+      play(runner, { swap: true, id, drop: solo }); panel();
+    }, provInfo);
+  };
+
+  bus.on('demo:new-office', ({ provider, cwd, prompt } = {}) => {
+    if (lv.on) return;
+    const PROVS = {
+      antigravity: { provider: 'antigravity', providerLabel: 'Antigravity', providerShort: 'AG', accent: '#FC8416' },
+      claude: { provider: 'claude', providerLabel: 'Claude Code', providerShort: 'CC', accent: '#D97757' },
+      codex: { provider: 'codex', providerLabel: 'Codex CLI', providerShort: 'CX', accent: '#10A37F' },
+      opencode: { provider: 'opencode', providerLabel: 'OpenCode', providerShort: 'OC', accent: '#6366F1' },
+    };
+    const p = PROVS[provider] ?? PROVS.antigravity;
+    const floor = Math.max(1, ...list().map(s => s.floor ?? 2)) + 1;
+    const folder = String(cwd || '').split(/[\\/]/).filter(Boolean).pop() || 'workspace';
+    const id = 'custom_' + (++customSeq);
+    CUSTOM.set(id, {
+      id,
+      floor,
+      ...p,
+      root: cwd || `~/${folder}`,
+      folder,
+      prompt: prompt || '',
+      title: prompt ? prompt.slice(0, 40) : `${p.providerLabel} · ${folder}`,
+      state: 'idle',
+      canReply: p.provider !== 'opencode',
+    });
+    push({ t: 'sessions', list: list() });
+    jump(id);
+  });
 
   // ---------- 你当面跟她说的话 ----------
   // 草图没有接着 Claude：话是真的收下了，但她只能老实说一句做不了。忙着的时候先排着，等手上这一步做完才看到，和真的一样
@@ -333,7 +401,7 @@ export async function init() {
     if (id === 'vend') { const j = [...(dir()?.S?.jobs?.values?.() ?? [])]; ui('toast', { title: j.length ? zh`后台命令 ${j.length} 个` : zh`没有后台命令在运行`, text: j.map(x => x.name).join(zh`、`) }); }
     if (id === 'stack') { const p = dir()?.S?.ctx?.pct; ui('toast', { title: p == null ? zh`上下文还没读到` : zh`上下文约 ${Math.round(p * 100)}%`, text: p == null ? '' : zh`到约 80% 会自动压缩`, safe: true }); }
     if (id === 'sessions') ui('showOverview', true);
-    if (id === 'lift') ui('phone', true, 'floors');
+    if (id === 'lift') ui('phone', true, 'floors', { creator: true });
     if (id === 'deskphone') ui('phone', true);
   });
 

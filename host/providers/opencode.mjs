@@ -93,7 +93,7 @@ export class OpenCodeProvider {
             accent: this.provider.accent,
             layout: this.provider.layout,
             canReply: false,
-            floor: assignFloor(canonicalId, 'opencode'),
+            floor: null,
             root: String(row.directory ?? ''),
             title: titleFromPrompt(row.title, row.directory ? basename(String(row.directory)) : 'OpenCode'),
             model: '',
@@ -111,6 +111,7 @@ export class OpenCodeProvider {
         state.lastTimestamp = updatedAt;
         if (row.title) state.title = titleFromPrompt(row.title, state.title);
         if (row.directory) state.root = String(row.directory);
+        state.floor ??= assignFloor(canonicalId, 'opencode', state.root);
 
         const parts = db
           .prepare(

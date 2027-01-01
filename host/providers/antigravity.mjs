@@ -83,7 +83,7 @@ export class AntigravityProvider {
           accent: this.provider.accent,
           layout: this.provider.layout,
           canReply: true,
-          floor: assignFloor(item.id, 'antigravity'),
+          floor: null,
           transcriptPath: item.transcriptPath,
           root: '',
           title: '',
@@ -117,6 +117,7 @@ export class AntigravityProvider {
       if (meta.model) state.model = meta.model;
       state.lastTimestamp = meta.lastTimestamp || item.mtimeMs;
       state.status = meta.status;
+      state.floor ??= assignFloor(item.id, 'antigravity', state.root);
 
       if (isNew) {
         state.processedIndex = entries.length - 1;

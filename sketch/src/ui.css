@@ -716,3 +716,15 @@ html[lang=en] #ui :is(.opt small,.log .me p,.md p,.md li,.md td,.cd small,.cd p)
 #ui .ph-sel{height:calc(40*var(--u));padding:0 calc(10*var(--u));border-radius:calc(8*var(--u));border:calc(2*var(--u)) solid var(--navy);background:#fff;color:var(--navy);font-size:calc(20*var(--u))}
 #ui .ph-compose-row{display:flex;gap:calc(8*var(--u));align-items:center}
 #ui .ph-in{flex:1;min-width:0;height:calc(44*var(--u));padding:0 calc(12*var(--u));border-radius:calc(9*var(--u));border:calc(2*var(--u)) solid var(--navy);background:#fff;color:var(--navy);font-size:calc(21*var(--u));user-select:text}
+
+#ui .ph-floors-bar{display:flex;gap:calc(8*var(--u))}
+#ui .ph-add-btn{width:100%;justify-content:center;display:flex;align-items:center}
+#ui .ph-create{display:flex;flex-direction:column;gap:calc(10*var(--u));padding:calc(14*var(--u)) calc(16*var(--u));background:#fff;border:calc(2.5*var(--u)) solid var(--navy);border-radius:calc(14*var(--u))}
+#ui .ph-create-hd{display:flex;align-items:center;justify-content:space-between;gap:calc(8*var(--u));font-size:calc(22*var(--u))}
+#ui .ph-prov-grid{display:grid;grid-template-columns:1fr 1fr;gap:calc(8*var(--u))}
+#ui .ph-prov-opt{display:flex;flex-direction:column;align-items:flex-start;gap:calc(2*var(--u));padding:calc(8*var(--u)) calc(10*var(--u));border:calc(2*var(--u)) solid var(--hair);border-left:calc(5*var(--u)) solid var(--prov,var(--orange));border-radius:calc(10*var(--u));background:#faf6ee;color:var(--navy);font:700 calc(19*var(--u))/1.2 var(--body);text-align:left}
+#ui .ph-prov-opt.on{background:#FFF0DF;border-color:var(--prov,var(--orange));box-shadow:0 0 0 calc(2*var(--u)) rgba(252,132,22,.22)}
+#ui .ph-prov-opt.miss{opacity:.68}
+#ui .ph-prov-opt small{font-size:calc(17*var(--u));font-weight:500;color:var(--soft)}
+#ui .ph-lbl{font-size:calc(19*var(--u));font-weight:700;color:var(--soft);margin-top:calc(2*var(--u))}
+#ui .ph-err{padding:calc(8*var(--u)) calc(12*var(--u));border-radius:calc(8*var(--u));background:#ffe4e9;color:#b81d3c;font-size:calc(19*var(--u));font-weight:700}

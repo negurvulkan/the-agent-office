@@ -11,11 +11,14 @@ import { ClaudeProvider } from './providers/claude.mjs';
 import { CodexProvider } from './providers/codex.mjs';
 import { OpenCodeProvider } from './providers/opencode.mjs';
 import { detectInstalledProviders, getProvider, normalizeSessionId } from './providers/registry.mjs';
+import { checkProviderBinary } from './launcher.mjs';
+import { cut } from '../anti-office-plugin/lib/redact.mjs';
 
 export class MultiProviderWatcher {
-  constructor({ onEvents, onSessionActive }) {
+  constructor({ onEvents, onSessionActive, onPendingReplaced }) {
     this.onEvents = onEvents;
     this.onSessionActive = onSessionActive;
+    this.onPendingReplaced = onPendingReplaced;
     this.providers = {
       antigravity: new AntigravityProvider(),
       claude: new ClaudeProvider(),
@@ -23,18 +26,82 @@ export class MultiProviderWatcher {
       opencode: new OpenCodeProvider(),
     };
     this.sessions = new Map(); // canonicalId -> state
+    this.pendingOffices = new Map(); // pendingId -> { id, provider, root, floor, createdAt, rows }
     this.floorMap = new Map(); // canonicalId -> floor number (>= 2)
     this.nextFloor = 2;
     this.timer = null;
     this.scanning = false;
   }
 
-  assignFloor(id) {
+  assignFloor(id, providerId = null, root = '') {
     const existing = this.floorMap.get(id);
     if (existing != null) return existing;
+
+    if (providerId && !id.includes('_pending_')) {
+      const now = Date.now();
+      for (const [pid, pending] of this.pendingOffices) {
+        if (pending.provider !== providerId) continue;
+        if (now - pending.createdAt > 180_000) {
+          this.pendingOffices.delete(pid);
+          continue;
+        }
+        if (!pending.root || !root || pending.root === root) {
+          this.pendingOffices.delete(pid);
+          this.sessions.delete(pid);
+          this.floorMap.delete(pid);
+          this.floorMap.set(id, pending.floor);
+          this.onPendingReplaced?.(pid, id);
+          return pending.floor;
+        }
+      }
+    }
+
     const floor = this.nextFloor++;
     this.floorMap.set(id, floor);
     return floor;
+  }
+
+  createPendingOffice({ provider: providerHint, cwd = '', title = '', prompt = '' }) {
+    const prov = getProvider(providerHint);
+    const id = `${prov.prefix}_pending_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const floor = this.assignFloor(id);
+    const folder = cwd ? basename(cwd) : prov.name;
+    const displayTitle = title.trim() || (prompt ? cut(prompt.trim(), 56) : `${prov.name} (${folder})`);
+    const rows = [];
+    if (prompt && prompt.trim()) {
+      rows.push({ who: 'you', text: cut(prompt.trim(), 2000), ago: 0 });
+    }
+    const state = {
+      id,
+      rawId: id,
+      pending: true,
+      provider: prov.id,
+      providerLabel: prov.name,
+      providerShort: prov.short,
+      accent: prov.accent,
+      layout: prov.layout,
+      canReply: prov.canReply,
+      floor,
+      root: cwd,
+      title: displayTitle,
+      model: '',
+      lastTimestamp: Date.now(),
+      status: prompt ? 'busy' : 'idle',
+      historyBundle: buildCanonicalHistoryBundle({
+        id,
+        providerId: prov.id,
+        floor,
+        title: displayTitle,
+        root: cwd,
+        model: '',
+        status: prompt ? 'busy' : 'idle',
+        canReply: prov.canReply,
+        rows,
+      }),
+    };
+    this.pendingOffices.set(id, { id, provider: prov.id, root: cwd, floor, createdAt: Date.now() });
+    this.sessions.set(id, state);
+    return state;
   }
 
   start() {
@@ -87,12 +154,18 @@ export class MultiProviderWatcher {
     this.scanning = true;
     try {
       const hooks = {
-        assignFloor: (id) => this.assignFloor(id),
+        assignFloor: (id, providerId, root) => this.assignFloor(id, providerId, root),
         onSessionActive: (state) => {
+          if (state.id && !state.pending) {
+            state.floor = this.assignFloor(state.id, state.provider, state.root);
+          }
           this.sessions.set(state.id, state);
           this.onSessionActive(state.id, state);
         },
         onEvents: (state, events) => {
+          if (state.id && !state.pending) {
+            state.floor = this.assignFloor(state.id, state.provider, state.root);
+          }
           this.sessions.set(state.id, state);
           this.onEvents(state.id, events, state);
         },
@@ -129,6 +202,10 @@ export class MultiProviderWatcher {
   }
 
   async getHistoryRows(sessionId) {
+    const pendingState = this.sessions.get(sessionId);
+    if (pendingState?.pending && pendingState.historyBundle) {
+      return pendingState.historyBundle;
+    }
     const { id, provider } = normalizeSessionId(sessionId);
     const adapter = this.providers[provider.id];
     const rows = await adapter?.getHistoryRows?.(id);
@@ -173,10 +250,15 @@ export class MultiProviderWatcher {
     for (const s of this.sessions.values()) {
       counts.set(s.provider, (counts.get(s.provider) ?? 0) + 1);
     }
-    return detectInstalledProviders().map((p) => ({
-      ...p,
-      sessions: counts.get(p.id) ?? 0,
-    }));
+    return detectInstalledProviders().map((p) => {
+      const bin = checkProviderBinary(p.id);
+      return {
+        ...p,
+        cliInstalled: bin.available,
+        binary: bin.binary,
+        sessions: counts.get(p.id) ?? 0,
+      };
+    });
   }
 }
 

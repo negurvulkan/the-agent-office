@@ -142,7 +142,7 @@ export class CodexProvider {
           accent: this.provider.accent,
           layout: this.provider.layout,
           canReply: true,
-          floor: assignFloor(item.id, 'codex'),
+          floor: null,
           transcriptPath: item.transcriptPath,
           root: '',
           title: '',
@@ -172,6 +172,7 @@ export class CodexProvider {
       if (meta.model) state.model = meta.model;
       state.lastTimestamp = meta.lastTimestamp || item.mtimeMs;
       state.status = meta.status;
+      state.floor ??= assignFloor(item.id, 'codex', state.root);
 
       if (isNew) {
         state.processedIndex = entries.length - 1;
