@@ -24,6 +24,7 @@ addEventListener('error', e => note('页面', e.error ?? e.message));
 addEventListener('unhandledrejection', e => note('异步', e.reason));
 
 W.reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (W.embed) document.documentElement.classList.add('embed');
 // 画质：W.low 是省电。你自己选的，记在这个窗口里，下次一打开就是。自动换的（auto）头一回只管这一次，免得电脑一时忙，以后就一直是低的；
 // 下次打开又吃力，才记成省电。网址写了 ?q= 的听网址
 let picked = W.q.get('q'), once = false; try { picked ??= localStorage.getItem('cw-quality'); } catch { /* 读不了就当没选过 */ }
@@ -92,7 +93,7 @@ async function start() {
   if (code.hero && W.q.get('hero') !== '0') for (const s of ['three/addons/loaders/GLTFLoader.js', '@pixiv/three-vrm']) import(s).catch(() => {});
   try { await pickLayout(); } catch (e) { note('布局', e); return bootFail(zh`布局数据没读到`); }
   say(zh`正在取字体…`); const text = letters(); await soon(Promise.all([needFont(`48px ${FONT.head}`, EN ? 'abc' : '工作室想问你一下交给你了体力用完先停在这'), needFont(`700 24px ${FONT.body}`, EN ? 'abc' : '会话待办'), needFont(`500 20px ${FONT.code}`, 'abc')]), 1500);   // 字体慢就先开门，到了会自动重画
-  showCard(W.layout);
+  if (!W.embed) showCard(W.layout);
   for (const [i, name] of names.entries()) {
     prog(0.6 * i / names.length); say(SAY[name] ?? zh`马上就好…`); await breathe();
     try { const m = await code[name]; W.mods[name] = (await m.init(W)) ?? {}; liveMods = null; if (name === 'gear') for (const k in W.mods.gear) if (k !== 'update') (W.mods.room ??= {})[k] = W.mods.gear[k]; } catch (e) { note(name, e); W.mods[name] = {}; liveMods = null; }
@@ -103,10 +104,10 @@ async function start() {
   prog(0.8); say(zh`正在开灯…`); W.mods.label?.thing?.('warm', { text: '', pos: [0, -9, 0], near: 0.01 }); try { await W.mods.stage?.warm?.(k => prog(0.8 + 0.18 * k)); } catch (e) { note('预热', e); }      // 'warm' 是一条永远看不见的字：留着它，悬浮字的着色器就不会被扔掉重编
   if (!frozen) for (let t = 0; t < 1; t += 1 / 30) step(1 / 30);              // 椅子、灯光、名牌先走到位，开门就是平稳的
   // 界面彩排。开门画面透一丁点（看不出来）：完全不透的话，浏览器知道底下看不见，就不画了
-  if (boot && !W.q.has('shot') && !document.hidden) { say(zh`正在收拾界面…`); const end = performance.now() + 8000; boot.style.transition = 'none'; boot.style.opacity = 0.996; await breathe(); try { await W.mods.ui?.warm?.(() => calm().then(() => performance.now() < end)); } catch (e) { note('界面彩排', e); } boot.style.opacity = ''; void boot.offsetWidth; boot.style.transition = ''; }
+  if (boot && !W.embed && !W.q.has('shot') && !document.hidden) { say(zh`正在收拾界面…`); const end = performance.now() + 8000; boot.style.transition = 'none'; boot.style.opacity = 0.996; await breathe(); try { await W.mods.ui?.warm?.(() => calm().then(() => performance.now() < end)); } catch (e) { note('界面彩排', e); } boot.style.opacity = ''; void boot.offsetWidth; boot.style.transition = ''; }
   W.mods.stage?.render?.(); await W.mods.stage?.settle?.();                  // 显卡手上的活干完再开门，不然头一秒会顿
   open = true; W.ready = true; bus.emit('ready'); prog(1); for (let i = 0; i < 4; i++) await breathe(); await W.mods.stage?.settle?.();
-  if (W.q.has('shot')) boot?.remove(); else boot?.classList.add('gone'); since = performance.now();
+  if (W.embed || W.q.has('shot')) boot?.remove(); else boot?.classList.add('gone'); since = performance.now();
 }
 // 开门前等她到。机器慢、等不及可以先进去
 function heroHere() {
@@ -169,13 +170,31 @@ function scheduleSlowSave() {
 function jot(gap) { slows.push([new Date().toTimeString().slice(0, 8), Math.round(gap), Math.round(mine), W.mods.director?.now ?? '']); if (slows.length > 60) slows.shift(); scheduleSlowSave(); }
 function loop(now) {
   requestAnimationFrame(loop);
-  const cap = document.hasFocus() ? (W.fps ?? (W.mods.mouse?.on ? quick : 60)) : 30;                      // 300 Hz 的屏也只画该画的
+  if (W.pausedRender) { last = now; return; }
+  const cap = W.embed ? (W.fps ?? 18) : (document.hasFocus() ? (W.fps ?? (W.mods.mouse?.on ? quick : 60)) : 30);                      // 300 Hz 的屏也只画该画的
   const gap = 1000 / cap; if (now - last < gap - 1.5) return;
   const eyes = open && !document.hidden && document.hasFocus(); if (eyes && seen && now - last > 100 && now - last < 3e4) jot(now - last); seen = eyes;      // 半分钟以上的是电脑睡着了，不算
   const took = (now - last) / 1000, real = Math.min(0.1, took), dt = Math.min(0.1, took * (W.rate ?? 1)); watch(now - last, now); last = now;      // W.rate：重演时快进几倍，0 是停住
   if (!open || !W.mods.stage?.render) return;
   const t0 = performance.now(); if (!frozen) step(dt, real, Math.min(1, took));
   W.mods.stage.render(); (async () => { for (let i = 0; i < 8; i++) await null; mine = performance.now() - t0; })();      // 她的动作排在这一帧后头接着跑，也算我们的
+}
+if (W.embed) {
+  addEventListener('message', e => {
+    if (e.origin !== location.origin || !e.data || typeof e.data !== 'object') return;
+    if (e.data.type === 'ao:embed-fps') {
+      const f = Number(e.data.fps);
+      if (Number.isFinite(f) && f >= 5 && f <= 60) W.fps = f;
+    } else if (e.data.type === 'ao:embed-camera') {
+      W.embedCam = String(e.data.cam || 'board');
+      bus.emit('embed:camera', W.embedCam);
+    } else if (e.data.type === 'ao:embed-session') {
+      W.embedSession = String(e.data.sessionId || '');
+      bus.emit('embed:session', W.embedSession);
+    } else if (e.data.type === 'ao:embed-time' && e.data.time) {
+      W.mods.stage?.setTime?.(e.data.time, false);
+    }
+  });
 }
 addEventListener('visibilitychange', () => { seen = false; if (document.hidden) flushSlows(); });      // 被挡住、收起来的时候本来就一帧不画，不算
 addEventListener('pagehide', flushSlows);

@@ -162,7 +162,7 @@ export function handlePublicStaticRoute({ req, res, url, pathname, rand, sketchD
       .replace(/<script(?=[ >])/g, `<script nonce="${nonce}"`);
     res.setHeader(
       'Content-Security-Policy',
-      `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'nonce-${nonce}' 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' data: blob:`,
+      `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; frame-src 'self'; script-src 'nonce-${nonce}' 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' data: blob:`,
     );
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);

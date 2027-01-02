@@ -107,6 +107,11 @@ export function liver({ dir, ui, swap, panel }) {
   function filled(m) {
     meet(m); if (here && m !== here && here.over && here.root === m.root && !m.met && !here.app && !m.app) { m.after = here; dir().inherit(here.id, m.id); }      // 正看着的那个关掉了、同一个文件夹又开了一个（在终端里清空重来）：当它是接着的。早就开着的不算。客户端里的不靠文件夹猜，认是不是同一行
     if (m.now) m.rows.push({ t: Date.now(), e: 'session.state', d: { status: m.now } }); if (!m.met) m.looked = Date.now();
+    if (W.embed && W.embedSession) {
+      if (on && m.id === W.embedSession) show(m);
+      else if (on && m === want) show(m);
+      return;
+    }
     if (on && (!here || m === here)) show(m); else { build(m); if (on && m === want) head(m); } names();
   }
   function gone(id, why, replacedBy) {
@@ -375,8 +380,19 @@ export function liver({ dir, ui, swap, panel }) {
     // 一打开页面就先连上，等开了门再摆
     connect() {
       // 小程序打开这个窗口时，网址里带着一张用过就作废的票，拿它换进门的凭证。刷新、换布景重开的，凭证还在
-      const h = location.hash.slice(1), door = h ? post('/enter', h).then(r => { if (r.ok) history.replaceState(null, '', location.pathname + location.search); }).catch(() => {}) : Promise.resolve(); W.watch = WATCH; first = door.then(() => { bus.emit('auth:ready'); W.refreshAvatars?.(); listen(); browse(); return look(); }); held = door.then(() => fetch('/keep')).then(r => (r.ok ? r.json() : null)).then(k => { last = k?.kept?.at; return k; }).catch(() => null);
-      addEventListener('pagehide', () => { if (kept != null) navigator.sendBeacon('/keep', mine()); navigator.sendBeacon('/bye'); });      // 走之前把最后写的几个字也存上，再打个招呼：这是正常走的，不是崩了
+      const h = location.hash.slice(1), door = h ? post('/enter', h).then(r => { if (r.ok) history.replaceState(null, '', location.pathname + location.search); }).catch(() => {}) : Promise.resolve(); W.watch = WATCH; first = door.then(() => { bus.emit('auth:ready'); W.refreshAvatars?.(); listen(); browse(); return W.embed ? null : look(); }); held = W.embed ? Promise.resolve(null) : door.then(() => fetch('/keep')).then(r => (r.ok ? r.json() : null)).then(k => { last = k?.kept?.at; return k; }).catch(() => null);
+      if (!W.embed) addEventListener('pagehide', () => { if (kept != null) navigator.sendBeacon('/keep', mine()); navigator.sendBeacon('/bye'); });      // 走之前把最后写的几个字也存上，再打个招呼：这是正常走的，不是崩了
+      if (W.embed) {
+        bus.on('embed:session', sid => {
+          if (!on || !sid) return;
+          const m = rooms.get(sid);
+          if (m === here) return;
+          if (m?.whole) { show(m); return; }
+          const target = m ?? room(sid);
+          want = target;
+          post(`/again?s=${encodeURIComponent(sid)}`).catch(() => {});
+        });
+      }
       bus.on('answer', a => { if (on && a.list) tell(a.session, { kind: 'answer', ask: a.id, picks: a.list.map(x => x.picks), own: a.list.map(x => x.own) }); keep(true); }); bus.on('message', a => { if (on) tell(a.session, { kind: 'say', text: a.text }); keep(true); });
       bus.on('phone:send', a => { if (on && a?.session && a?.text) tell(a.session, { kind: 'say', text: a.text }); });
       bus.on('phone:visit', id => { if (on && id) visitApp(id); });
@@ -389,6 +405,16 @@ export function liver({ dir, ui, swap, panel }) {
     },
     open() {
       on = true; opened = Date.now(); ui('demoNote', zh`实时`); panel();
+      if (W.embed) {
+        const targetId = W.embedSession;
+        const m = (targetId && rooms.get(targetId)) || [...rooms.values()].find(x => x.whole || x.tr);
+        if (m && (!targetId || m.id === targetId)) show(m);
+        else {
+          dir().reset(); dir().push({ t: 'link', on: true });
+          if (targetId) { want = room(targetId); post(`/again?s=${encodeURIComponent(targetId)}`).catch(() => {}); }
+        }
+        return;
+      }
       const l = [...rooms.values()].filter(m => m.tr), m = l.find(x => x.id === last) ?? l.sort((a, b) => (b.rows[b.rows.length - 1]?.t ?? 0) - (a.rows[a.rows.length - 1]?.t ?? 0))[0]; if (m) show(m); else { dir().reset(); dir().push({ t: 'link', on: true }); names(); ui('banner', zh`正在找客户端里开着的会话…`); }
       held?.then(back); first?.then(() => { if (!mod || mod.state === 'ok') return; if (later()) return wants(); if (!here) ui('menu', true, 'link'); else if (mod.state === 'old') ui('toast', { title: NEW, text: zh`点这里换上，也可以按 Esc`, safe: true, keep: true, mine: true, act: turnTo }); wants(); });      // 已经有会话连着的，不拿一整页盖住你，留一条在边上，点了、换了才走
     },

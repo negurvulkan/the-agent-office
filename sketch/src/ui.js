@@ -9,6 +9,7 @@ import { resolveAvatarEntry } from 'cw/avatars.js';
 import { createPhone } from 'cw/phone.js';
 import { createTerminalSidebar } from 'cw/terminal.js';
 import { createMinigames } from 'cw/minigames.js';
+import { createConference } from 'cw/conference.js';
 
 const GUARD = 0.6, ARM = 1.5, CPS = chars(40);          // 出现后多久才收按键；选中后多久才交出去；每秒几个字
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -164,6 +165,7 @@ export async function init() {
   const phone = createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang: LANG });
   const terminal = createTerminalSidebar({ root, esc, lang: LANG });
   const minigames = createMinigames({ root, esc, ico, toast, lang: LANG, agentName: () => W.agentName?.() || 'Antigravity' });
+  const conference = createConference({ root, esc, pv, stateOf, chip, toast, lang: LANG, onOpenChange: () => modes() });
   bus.on('minigame:open', () => modes());
   bus.on('toast:err', msg => toast({ title: String(msg || 'Error'), safe: true, level: 'fail' }));
   show(nTos, true); nTos.setAttribute('role', 'status');
@@ -211,14 +213,14 @@ export async function init() {
   const busy = () => !!cur || goods.on || paper.on || rep.on || menu.on || minigames.isOpen;
   function modes() {
     const is = { talk: cur, pick: cur, chat: rep.on && rep.ink, sheet: rep.on || (goods.on && goods.list), desk: goods.on && !goods.list, read: paper.on, menu: menu.on }; for (const k in is) root.classList.toggle(k, !!is[k]); ring();
-    const v = busy(); if (v) for (const t of [...toasts]) if (t.tip) drop(t, true);      // 教你怎么走路的那两条，界面一开就用不上了，别压在她脸上
+    const v = busy() || conference.isOpen; if (v) for (const t of [...toasts]) if (t.tip) drop(t, true);      // 教你怎么走路的那两条，界面一开就用不上了，别压在她脸上
     if (v === locked) return; locked = v; W.mods.player?.lock?.(v); bus.emit('ui:modal', v);
   }
   // 长纸盖住了上面的牌子：她等着你的事，写在纸头下面一条
   const kbd = k => `<span class="kbd">${k}</span>`, RING = { ask: zh`她有问题要问你，按 ${kbd('R')} 过去答`, permit: zh`她在等你去客户端批准，按 ${kbd('R')} 打开`, plan: zh`计划在客户端里等你看，按 ${kbd('R')} 去看`, back: zh`她还等着你回答，按 ${kbd('Esc')} 回去` };
   function ring() { const n = nPaper.querySelector('.rg'), k = !paper.on || W.tape ? '' : waiting?.kind ?? (cur?.kind === 'ask' ? 'back' : ''); nPaper.classList.toggle('asked', !!k); if (n && k && n.dataset.k !== k) { n.dataset.k = k; n.innerHTML = `${ico(WAIT[k]?.[0] ?? 'ask')}<span>${W.watch && k !== 'back' && (k !== 'ask' || W.watch.deaf) ? zh`她在等你：${WAIT[k][1]}` : RING[k]}</span>`; } }
   // 带按钮的界面都把鼠标放出来，关掉就收回去。画面边上的牌子、通知和小地图不算，它们各有各的按键
-  const wants = () => busy() || bk.on || ov.on || phone.isOpen || terminal.isOpen || devOpen || !!W.overlay || !!inBox();
+  const wants = () => busy() || bk.on || ov.on || phone.isOpen || terminal.isOpen || conference.isOpen || devOpen || !!W.overlay || !!inBox();
   // 点了界面外面的画面：收起来接着走。提问也一样，选过的都留着，回来接着答；看台上的输出内容时，点哪件就是哪件
   bus.on('ui:back', e => {
     if (W.tape && (rep.on || cur) && !menu.on && !paper.on) W.tape.tap(); else if (menu.on) setMenu(false); else if (minigames.isOpen) minigames.close(); else if (paper.on) shutPaper(); else if (rep.on) { if (W.ut - rep.at >= GUARD) shutRep(); } else if (cur) { if (!cur.A.shut && W.ut - cur.A.at >= GUARD) putOff(); }
@@ -227,7 +229,7 @@ export async function init() {
   bus.on('play', () => { if (devOpen) dev({ open: false }); }); bus.on('mouse', v => root.classList.toggle('fp', v));
   // 鼠标还没收进去：底下写一句怎么进去；走到一半放出来了，就写怎么接着走。收进去以后画面正中什么都不放，够得着的东西只在右下角提示
   let goAs = ''; function runGo() {
-    const M = W.mods.mouse, p = W.mods.player, idle = M?.able?.() && !W.tape && !M.play && !W.q.has('shot') && !busy() && !ov.on && !bk.on && !W.overlay && !p?.focused, as = !idle ? '' : p.mode === 'walk' ? 'walk' : 'board';
+    const M = W.mods.mouse, p = W.mods.player, idle = M?.able?.() && !W.tape && !M.play && !W.q.has('shot') && !W.embed && !busy() && !conference.isOpen && !ov.on && !bk.on && !W.overlay && !p?.focused, as = !idle ? '' : p.mode === 'walk' ? 'walk' : 'board';
     if (as === goAs) return; goAs = as; show(nGo1, !!as);
     if (as) nGo1.innerHTML = `<i class="bg"></i>${ico('mouse')}<span>${as === 'walk' ? zh`点一下画面接着走` : zh`点一下画面，走进去`}</span><small>${zh`Esc 打开菜单`}</small>`;
   }
@@ -852,7 +854,7 @@ export async function init() {
 
   // ---- 总览：按住 Tab，点一下 Tab 就钉住 ----
   const ov = { on: false, pin: false, at: 0, open: new Map() }, LATELY = 20;       // open：后台任务里哪几条你点开了、收起了；LATELY：已完成的只列最近这么多条，更早的去客户端看
-  function overview(o) { if (o) { const { ctx, tidyAt, title, meter: m, todos, ...rest } = o, was = JSON.stringify([D.todos, D.prior]); Object.assign(D, rest); if (o.sessions) phone.syncDemo(o.sessions); if (todos) { D.todos = todos; if (paper.todo && was !== JSON.stringify([todos, D.prior])) { if (!todos.length) paper.l = paper.l.map(t => (atIt(t) ? { ...t, status: 'held' } : t)); drawTodo(); } } if (m) meter(m); if (ctx !== undefined || title || tidyAt !== undefined) session({ ...(ctx !== undefined && { ctx }), ...(title && { title }), ...(tidyAt !== undefined && { tidyAt }) }); } redraw(); }
+  function overview(o) { if (o) { const { ctx, tidyAt, title, meter: m, todos, ...rest } = o, was = JSON.stringify([D.todos, D.prior]); Object.assign(D, rest); if (o.sessions) { phone.syncDemo(o.sessions); conference.syncDemo(o.sessions); } if (todos) { D.todos = todos; if (paper.todo && was !== JSON.stringify([todos, D.prior])) { if (!todos.length) paper.l = paper.l.map(t => (atIt(t) ? { ...t, status: 'held' } : t)); drawTodo(); } } if (m) meter(m); if (ctx !== undefined || title || tidyAt !== undefined) session({ ...(ctx !== undefined && { ctx }), ...(title && { title }), ...(tidyAt !== undefined && { tidyAt }) }); } redraw(); }
   function setOver(on, pin = false) { const anew = on && !ov.on; ov.on = on; ov.pin = pin; if (on && pin) W.mods.player?.halt?.(); if (on && devOpen) dev({ open: false }); if (anew) ov.past = false; if (on) { ov.at = W.ut; drawOver(); } show(nOv, on); if (anew) nOv.querySelector('.tks')?.scrollTo(0, 0); nOv.style.pointerEvents = pin ? 'auto' : ''; root.classList.toggle('over', on); }
   const redraw = () => { if (ov.on) drawOver(); };
   const todo8 = (a, n) => { const i = a.findIndex(atIt), j = i >= 0 ? i : a.findIndex(t => stateOf(t.status) !== 'done'), k = clamp((j < 0 ? a.length : j) - 2, 0, Math.max(0, a.length - n)); return a.slice(k, k + n); };      // 列不下时围着正在做的那条列
@@ -1107,6 +1109,11 @@ export async function init() {
       if (c === 'Escape' || (c === 'KeyK' && !e.repeat)) { if (!e.repeat) terminal.open(false); return true; }
       return true;
     }
+    if (conference.isOpen && !open && !ov.on && !bk.on) {
+      if (c === 'KeyH' && !e.repeat) { phone.toggle(); return true; }
+      if (c === 'KeyK' && !e.repeat) { terminal.toggle(); return true; }
+      return conference.onKey(e);
+    }
     if (c === 'Tab' && !open && !bk.on) { e.preventDefault(); if (e.repeat) return true; if (ov.on && ov.pin) setOver(false); else setOver(true); return true; }
     if (c === 'KeyP' && !e.repeat) { bus.emit('privacy', !priv); return true; }
     if (bk.on) { if (W.ut - bk.at < GUARD) return true; if (MOVE.test(c) && e.repeat) return false; const go = c === 'Enter' || c === 'KeyE' || c === 'Space'; shutBack(go); if (!/^Key[RTC]$/.test(c)) return go || c === 'Escape'; }      // 按的是 R、T、C：收了卡，接着照做
@@ -1140,6 +1147,7 @@ export async function init() {
     }
     if (c === 'KeyH' && !e.repeat) { phone.toggle(); return true; }
     if (c === 'KeyK' && !e.repeat) { terminal.toggle(); return true; }
+    if (c === 'KeyV' && !e.repeat && !W.embed) { conference.toggle(); return true; }
     if (c === 'KeyB' && !e.repeat && minigames.held) { minigames.deliver(); return true; }
     if (phone.isOpen && c === 'Escape') { if (!e.repeat) phone.open(false); return true; }
     if (terminal.isOpen && c === 'Escape') { if (!e.repeat) terminal.open(false); return true; }
@@ -1164,6 +1172,7 @@ export async function init() {
     if (box) {                                                 // 打字时别的模块一个键都收不到；中文选字时的回车不算交出去
       e.stopImmediatePropagation(); if (!e.repeat) box.typed = true; else if (!box.typed) { e.preventDefault(); return; }      // 按着键过来的：框打开以后还没新按过，连着冒出来的字都不算你写的
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && box.classList?.contains('conf-reply-in')) { e.preventDefault(); conference.cancelReply(); return; }
       if (rep.ink && nRep.contains(box)) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (!e.repeat) sendTalk(); } else if (e.key === 'Escape') { e.preventDefault(); if (!e.repeat) leaveTalk(); } else if (/^Page(Up|Down)$/.test(e.code)) { e.preventDefault(); roll(repBody(), e.code); } return; }
       if (!nOpts.contains(box)) return;
       if (!cur?.A || cur.A.shut) { e.preventDefault(); box.blur(); return; }                                   // 题刚被收走，输入框还在淡出：这一下不算
@@ -1177,9 +1186,9 @@ export async function init() {
   addEventListener('keyup', e => {
     if (e.code === 'KeyE' && root.classList.contains('peek')) { root.classList.remove('peek'); foot(); }
     if (e.code === 'Tab' && ov.on && !ov.pin) { if (W.ut - ov.at < 0.25) setOver(true, true); else setOver(false); }
-    if (!inBox() && !phone.isOpen && !terminal.isOpen) bus.emit('keyup', e.code);
+    if (!inBox() && !phone.isOpen && !terminal.isOpen && !conference.isOpen) bus.emit('keyup', e.code);
   }, true);
-  root.addEventListener('click', e => { const a = document.activeElement; if (e.detail && a?.closest?.('#ui button') && !a.closest('.phone, .termside, .minigame')) a.blur(); });      // 鼠标点过的按钮不留焦点：接着按回车是交、是收下，不是再点它一次
+  root.addEventListener('click', e => { const a = document.activeElement; if (e.detail && a?.closest?.('#ui button') && !a.closest('.phone, .termside, .minigame, .conf')) a.blur(); });      // 鼠标点过的按钮不留焦点：接着按回车是交、是收下，不是再点它一次
   addEventListener('blur', () => { if (ov.on && !ov.pin) setOver(false); root.classList.remove('peek'); });
   addEventListener('resize', fit); document.fonts.addEventListener?.('loadingdone', () => { if (cur) seat(); if (menu.on) drawMenu({ redrawCanvases: true }); });
 
@@ -1215,7 +1224,7 @@ export async function init() {
   fit(); drawDev(); meter({ state: 'unknown' }); show(nMt, false);               // 数据来之前两块牌子都先不出现
   return {
     session, todo, meter: o => { meter(o); show(nMt, !!o); }, sub, ask, talk, closeAsk, half, regain, undone, tidy, hold: () => { if (cur?.kind !== 'ask' || cur.A.shut || cur.A.edit) return false; putOff(); return true; }, makeWay, clear, wait, pop, deliver, toast, tip: (id, t) => { if (TIP[id] !== t) { TIP[id] = t; shown = null; } }, clearToasts: title => { for (const t of [...toasts]) if (title ? t.title === title : !t.mine) drop(t, true); }, back, privacy, hint, banner, dev, demoNote,
-    overview, state: overview, phone: (on = true, nextTab, opts) => phone.open(on, nextTab, opts), terminal: (on = true, opts) => terminal.open(on, opts), minigames, menu: (on = true, page) => { setMenu(!!on, page); return menu.on === !!on; }, linked: done => { if (!menu.on || menu.page !== 'link') return false; done ? setMenu(false) : drawMenu(); return true; }, map: (on = true) => setMap(!!on), showOverview: (on = true) => setOver(!!on, !!on), paper: (text, title, copy, cut, dir) => openPaper({ text, title, copy, cut, dir }), log: openLog, logged: rows => { if (rows && paper.was) paper.was.rows = rows; for (const v of [paper.log, rep.log]) if (v) { if (rows) v.rows = rows; v.stale = true; } }, auto, zoom, markdown,
+    overview, state: overview, phone: (on = true, nextTab, opts) => phone.open(on, nextTab, opts), terminal: (on = true, opts) => terminal.open(on, opts), conference: (on = true, layoutId) => { if (layoutId) conference.setLayout(layoutId); conference.open(on); }, minigames, menu: (on = true, page) => { setMenu(!!on, page); return menu.on === !!on; }, linked: done => { if (!menu.on || menu.page !== 'link') return false; done ? setMenu(false) : drawMenu(); return true; }, map: (on = true) => setMap(!!on), showOverview: (on = true) => setOver(!!on, !!on), paper: (text, title, copy, cut, dir) => openPaper({ text, title, copy, cut, dir }), log: openLog, logged: rows => { if (rows && paper.was) paper.was.rows = rows; for (const v of [paper.log, rep.log]) if (v) { if (rows) v.rows = rows; v.stale = true; } }, auto, zoom, markdown,
     warm, room: () => (rep.on && size !== 's' ? nRep.offsetLeft / innerWidth / 2 : terminal.isOpen && size !== 's' ? (innerWidth - terminal.width) / innerWidth / 2 : null),      // 说话的窗口占着右边：她的脸该落在画面多靠左的地方
     get busy() { return busy(); }, get talking() { return rep.on; }, get writing() { return rep.on ? inkBox()?.value ?? rep.text : ''; }, get away() { return paper.on || ov.on || menu.on || goods.on || !!W.overlay; }, get asking() { return cur?.kind === 'ask'; }, get pending() { return !!later; },
     update(dt = 0) {

@@ -289,6 +289,12 @@ export async function init() {
     feel(dt, me.x - x0, me.z - z0, own); if (mode === 'walk') nearPane(); findNear();
   }
   bus.on('resize', () => { fovNow = 0; });
+  const applyEmbedCam = (camName, dur = 0.25) => {
+    if (!camName || camName === 'board') unfocus(dur);
+    else if (L.cams?.[camName]) focus(camName, { dur });
+  };
+  if (W.embed && W.embedCam && W.embedCam !== 'board') applyEmbedCam(W.embedCam, 0);
+  bus.on('embed:camera', camName => applyEmbedCam(camName, 0.25));
   snap();
 
   return {

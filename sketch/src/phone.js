@@ -160,6 +160,7 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
   function renderFloors() {
     const headerBar = `<div class="ph-floors-bar">
       <button type="button" class="ph-btn hot ph-add-btn" data-ph="toggle-create">${creatorOpen ? t('− Abbrechen', '− Cancel', '− 取消') : t('+ Neues Büro über Fahrstuhl', '+ New office via elevator', '+ 通过电梯新建办公室')}</button>
+      <button type="button" class="ph-btn ph-conf-btn" data-ph="open-conf" title="${t('Mehrere Büros im Splitscreen ansehen (V)', 'View multiple offices in split screen (V)', '多办公室分屏视图 (V)')}">⊞ ${t('Konferenz', 'Split View', '分屏')}</button>
     </div>`;
     const creatorHtml = creatorOpen ? renderCreator() : '';
     if (!sessions.length) {
@@ -861,6 +862,11 @@ export function createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang }) 
       const id = b.dataset.id;
       setOpen(false);
       bus.emit('goto', id);
+      return;
+    }
+    if (act === 'open-conf') {
+      setOpen(false);
+      W.mods.ui?.conference?.(true);
       return;
     }
     if (act === 'visit') {

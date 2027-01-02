@@ -406,6 +406,18 @@ export async function init() {
   });
 
   bus.on('ready', () => {
+    if (W.embed) {
+      const first = W.q.get('demo') ?? 'main';
+      if (first === 'live') return lv.open();
+      const playEmbedSession = sid => {
+        const target = sid || 's1';
+        const runner = target === 's1' ? (c => migrate(c, 'code')) : target === 's2' ? SC.login : (D.SIDE[target] ? side(target) : (c => migrate(c, 'code')));
+        play(runner, { clean: true, id: target });
+      };
+      bus.on('embed:session', sid => { if (!lv.on && sid) playEmbedSession(sid); });
+      playEmbedSession(W.embedSession || 's1');
+      return;
+    }
     ui('demoNote', SAMPLE); panel();
     const drag = () => ui('toast', innerWidth < 720 ? { title: zh`拖着看，按 Esc 打开菜单`, sec: 6, safe: true } : { title: zh`按住左键拖着看，WASD 走动`, text: zh`E 互动 · Tab 总览 · Esc 打开菜单`, sec: 10, safe: true, tip: true });
     if (!m.mouse?.able?.()) drag(); else ui('toast', { title: zh`按 Esc 打开菜单，可以换布景`, text: zh`N 小地图 · M 声音`, sec: 8, safe: true, tip: true });

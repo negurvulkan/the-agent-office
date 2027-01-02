@@ -338,6 +338,7 @@ export async function init() {
     for (const n of want.keys()) startLoop(n);
   }
   function setOn(flag) {
+    if (W.embed) return;
     flag = !!flag; if (flag === on) return;
     on = flag;
     if (on) resumeAll();

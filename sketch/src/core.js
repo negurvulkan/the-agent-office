@@ -35,12 +35,19 @@ function writeJsonMap(key, map) {
 }
 
 // ---- 共享状态 ----
+const _q = new URLSearchParams(location.search);
+const _qFps = Number(_q.get('fps'));
 export const W = {
   scene: new THREE.Scene(),
   camera: new THREE.PerspectiveCamera(52, 16 / 9, 0.05, 6000),
   renderer: null,
   t: 0, dt: 0, ut: 0,                            // t：世界时间（秒），所有动画只看它，不用 setTimeout。ut：界面的时间，只管"打开多久了才收按键"这类，重演停住时照走
-  q: new URLSearchParams(location.search),
+  q: _q,
+  embed: _q.get('embed') === '1',
+  embedSession: _q.get('session') || '',
+  embedCam: _q.get('cam') || 'board',
+  pausedRender: false,
+  ...(Number.isFinite(_qFps) && _qFps >= 5 && _qFps <= 60 ? { fps: _qFps } : {}),
   env: { name: 'day', day: 1, dusk: 0, night: 0 }, // 三个权重加起来是 1，切换时平滑过渡
   solids: [],                                    // 走路要绕开的东西，三种形状见 nav.js
   hot: [],                                       // 能互动的东西 {id,name,pos:Vector3,r,verb,act}
