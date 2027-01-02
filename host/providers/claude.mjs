@@ -5,15 +5,18 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cut, trim } from '../../anti-office-plugin/lib/redact.mjs';
 import {
-  buildCanonicalHistoryBundle,
+  buildSubagentReportEvent,
+  buildSubagentSpawnEvents,
   buildToolResult,
   canonicalizeTool,
+  HistoryAccumulator,
   makeContextMeasure,
   parseJsonlFile,
+  tailJsonlFile,
   titleFromPrompt,
   walkJsonlFiles,
 } from './base.mjs';
-import { PROVIDERS } from './registry.mjs';
+import { PROVIDERS, sessionUuid } from './registry.mjs';
 
 const MAX_SESSIONS = 12;
 
@@ -39,16 +42,19 @@ export function summarizeClaudeEntries(entries, fallbackName) {
     if (ts > lastTimestamp) lastTimestamp = ts;
     if (!root && typeof e?.cwd === 'string' && e.cwd.trim()) root = e.cwd.trim();
 
-    if (e?.type === 'user' && !e?.isMeta && !title) {
+    if (e?.type === 'user' && !e?.isMeta) {
       const txt = extractTextFromContent(e?.message?.content);
-      if (txt && !txt.startsWith('<command-')) title = titleFromPrompt(txt, '');
+      if (txt && !txt.startsWith('<command-')) {
+        if (!title) title = titleFromPrompt(txt, '');
+        status = 'busy';
+      }
     }
 
     if (e?.type === 'assistant') {
       if (e?.message?.model) model = String(e.message.model);
       const blocks = Array.isArray(e?.message?.content) ? e.message.content : [];
       const hasTools = blocks.some((b) => b?.type === 'tool_use');
-      status = hasTools ? 'busy' : 'idle';
+      status = hasTools || e?.message?.stop_reason === null ? 'busy' : 'idle';
     }
   }
 
@@ -59,6 +65,64 @@ export function summarizeClaudeEntries(entries, fallbackName) {
     lastTimestamp,
     status,
   };
+}
+
+function resetClaudeMeta(state) {
+  state.hasPromptTitle = false;
+  state.hasSessionIdField = false;
+  state.hasNativeSessionEntry = false;
+  state.nativeStartedAt = 0;
+  state.fallbackStart = 0;
+  state.startedAt = 0;
+  state.lastMetaTs = 0;
+  state.resumeCwd = '';
+  state.resumeId = null;
+  state.title = '';
+  state.root = '';
+  state.model = '';
+  state.status = 'idle';
+  state.emittedModel = '';
+  state.toolMap?.clear();
+  state.activeSubagents?.clear();
+  state.stepCounter = 0;
+}
+
+function applyClaudeMetaEntry(state, e, uuid) {
+  const ts = Date.parse(e?.timestamp ?? '') || 0;
+  if (ts > (state.lastMetaTs ?? 0)) state.lastMetaTs = ts;
+  if (!state.root && typeof e?.cwd === 'string' && e.cwd.trim()) state.root = e.cwd.trim();
+
+  if (e?.sessionId) {
+    state.hasSessionIdField = true;
+    if (uuid && sessionUuid(e.sessionId) === uuid) {
+      state.hasNativeSessionEntry = true;
+      if (!state.resumeCwd && typeof e.cwd === 'string' && e.cwd.trim()) state.resumeCwd = e.cwd.trim();
+      if (!state.nativeStartedAt && ts) state.nativeStartedAt = ts;
+    }
+  } else if (!state.hasSessionIdField) {
+    if (!state.fallbackStart && ts) state.fallbackStart = ts;
+  }
+
+  if (e?.type === 'user' && !e?.isMeta) {
+    const txt = extractTextFromContent(e?.message?.content);
+    if (txt && !txt.startsWith('<command-')) {
+      if (!state.hasPromptTitle) {
+        const t = titleFromPrompt(txt, '');
+        if (t) {
+          state.hasPromptTitle = true;
+          state.title = t;
+        }
+      }
+      state.status = 'busy';
+    }
+  }
+
+  if (e?.type === 'assistant') {
+    if (e?.message?.model) state.model = String(e.message.model);
+    const blocks = Array.isArray(e?.message?.content) ? e.message.content : [];
+    const hasTools = blocks.some((b) => b?.type === 'tool_use');
+    state.status = hasTools || e?.message?.stop_reason === null ? 'busy' : 'idle';
+  }
 }
 
 export class ClaudeProvider {
@@ -83,7 +147,8 @@ export class ClaudeProvider {
     return files
       .slice(0, MAX_SESSIONS)
       .map((f) => {
-        const rawId = basename(f.path, '.jsonl').replace(/[^A-Za-z0-9_-]/g, '_');
+        const name = basename(f.path, '.jsonl').replace(/[^A-Za-z0-9_-]/g, '_');
+        const rawId = sessionUuid(name) ?? name;
         return {
           rawId,
           id: `cc_${rawId}`,
@@ -118,41 +183,55 @@ export class ClaudeProvider {
           model: '',
           lastTimestamp: item.mtimeMs,
           status: 'idle',
-          processedIndex: -1,
+          byteOffset: 0,
+          ino: null,
           mtimeMs: 0,
           size: 0,
+          lastMetaTs: 0,
+          hasPromptTitle: false,
+          hasSessionIdField: false,
+          hasNativeSessionEntry: false,
+          nativeStartedAt: 0,
+          fallbackStart: 0,
+          resumeCwd: '',
+          resumeId: null,
           emittedModel: '',
           toolMap: new Map(),
+          activeSubagents: new Map(),
           stepCounter: 0,
         };
         this.sessions.set(item.id, state);
       }
 
-      if (state.mtimeMs === item.mtimeMs && state.size === item.size) continue;
+      if (state.transcriptPath === item.transcriptPath && state.mtimeMs === item.mtimeMs && state.size === item.size) continue;
+      if (state.transcriptPath !== item.transcriptPath) {
+        state.byteOffset = 0;
+        state.ino = null;
+        resetClaudeMeta(state);
+      }
+      state.transcriptPath = item.transcriptPath;
       state.mtimeMs = item.mtimeMs;
       state.size = item.size;
 
-      const entries = parseJsonlFile(item.transcriptPath);
-      if (!entries.length) continue;
+      const { entries: newEntries, reset } = tailJsonlFile(item.transcriptPath, state);
+      if (reset) resetClaudeMeta(state);
+      if (!newEntries.length) continue;
 
-      const meta = summarizeClaudeEntries(entries, item.rawId);
-      state.title = meta.title;
-      if (meta.root) state.root = meta.root;
-      if (meta.model) state.model = meta.model;
-      state.lastTimestamp = meta.lastTimestamp || item.mtimeMs;
-      state.status = meta.status;
-      state.floor ??= assignFloor(item.id, 'claude', state.root);
+      const uuid = sessionUuid(item.rawId);
+      for (const entry of newEntries) applyClaudeMetaEntry(state, entry, uuid);
+      state.resumeId = state.hasSessionIdField ? (state.hasNativeSessionEntry ? uuid : null) : uuid;
+      state.startedAt = state.hasSessionIdField ? (state.nativeStartedAt || 0) : (state.fallbackStart || 0);
+      if (state.resumeCwd) state.root = state.resumeCwd;
+      if (!state.hasPromptTitle) state.title = state.root ? basename(state.root) : (item.rawId || 'Claude Code');
+      state.lastTimestamp = state.lastMetaTs || item.mtimeMs;
+      state.floor ??= assignFloor(item.id, 'claude', state.root, state.startedAt);
 
       if (isNew) {
-        state.processedIndex = entries.length - 1;
         onSessionActive(state);
         continue;
       }
 
       const hookLive = now - (this.hookSeen.get(item.id) ?? 0) < 4000;
-      const newEntries = entries.slice(state.processedIndex + 1);
-      if (!newEntries.length) continue;
-      state.processedIndex = entries.length - 1;
 
       onSessionActive(state);
       const events = [];
@@ -165,6 +244,7 @@ export class ClaudeProvider {
 
   translateEntry(state, entry, events, hookLive) {
     const t = Date.parse(entry?.timestamp ?? '') || Date.now();
+    state.activeSubagents ??= new Map();
     if (entry?.type === 'user') {
       const blocks = Array.isArray(entry?.message?.content) ? entry.message.content : [];
       for (const b of blocks) {
@@ -183,11 +263,39 @@ export class ClaudeProvider {
               ...(err && { error: err }),
             }, 8000),
           });
+          if (prev?.name === 'Agent') {
+            const agentId = prev.agentId || `sub_${b.tool_use_id}`;
+            state.activeSubagents.delete(b.tool_use_id);
+            const bgMatch = /agentId:\s*([A-Za-z0-9_-]+)/i.exec(out);
+            if (!err && prev.input?.run_in_background && bgMatch) {
+              state.activeSubagents.set(bgMatch[1], agentId);
+            } else {
+              events.push(buildSubagentReportEvent({
+                t: t + 1,
+                agentId,
+                status: err ? 'failed' : 'completed',
+                text: err || out,
+              }));
+            }
+          }
+        }
+      }
+      const text = extractTextFromContent(entry?.message?.content);
+      if (text && /<task-notification>/i.test(text)) {
+        const taskId = /<task-id>\s*([^<\s]+)\s*<\/task-id>/i.exec(text)?.[1];
+        const statusRaw = (/<status>\s*([^<\s]+)\s*<\/status>/i.exec(text)?.[1] || '').toLowerCase();
+        const resultText = /<result>\s*([\s\S]*?)\s*<\/result>/i.exec(text)?.[1]
+          || /<summary>\s*([\s\S]*?)\s*<\/summary>/i.exec(text)?.[1]
+          || '';
+        const trackedId = taskId && state.activeSubagents.get(taskId);
+        if (trackedId) {
+          state.activeSubagents.delete(taskId);
+          const status = statusRaw === 'killed' || statusRaw === 'stopped' ? 'stopped' : statusRaw === 'failed' ? 'failed' : 'completed';
+          events.push(buildSubagentReportEvent({ t, agentId: trackedId, status, text: resultText }));
         }
       }
       if (!hookLive && !entry?.isMeta) {
-        const text = extractTextFromContent(entry?.message?.content);
-        if (text && !text.startsWith('<command-')) {
+        if (text && !text.startsWith('<command-') && !text.startsWith('<task-notification>')) {
           events.push({ t, e: 'prompt.submit', d: trim({ text, origin: { kind: 'composer' } }, 6000) });
         }
       }
@@ -212,38 +320,52 @@ export class ClaudeProvider {
       const blocks = [];
       let textOut = '';
 
-      if (!hookLive && content.length > 0) {
-        events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
+      if (content.length > 0) {
+        if (!hookLive) {
+          events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
+        }
         content.forEach((b, idx) => {
           if (b?.type === 'thinking' && b.thinking) {
-            events.push({ t, e: 'step.block', d: { turnId, index: state.stepCounter, at: idx, kind: 'thinking' } });
-            blocks.push({ at: idx, kind: 'thinking', id: null, name: null, text: cut(b.thinking, 4000), input: null });
+            if (!hookLive) {
+              events.push({ t, e: 'step.block', d: { turnId, index: state.stepCounter, at: idx, kind: 'thinking' } });
+              blocks.push({ at: idx, kind: 'thinking', id: null, name: null, text: cut(b.thinking, 4000), input: null });
+            }
           } else if (b?.type === 'tool_use') {
             const [name, input] = canonicalizeTool(b.name, b.input);
             const id = b.id || `${turnId}_${idx}`;
-            state.toolMap.set(id, { name, input });
-            events.push({ t, e: 'step.tool', d: { turnId, index: state.stepCounter, at: idx, id, name } });
-            blocks.push({ at: idx, kind: 'tool', id, name, text: null, input: trim(input, 8000) });
-            if (name === 'Agent') {
-              events.push({ t: t + 1, e: 'agent.spawn', d: trim({ toolUseId: id, description: input.description || 'Subagent', name: input.name || 'Claude Helper' }) });
-              events.push({ t: t + 2, e: 'agent.spawned', d: { toolUseId: id, agentId: `sub_${id}` } });
+            const agentId = name === 'Agent' ? `sub_${id}` : undefined;
+            state.toolMap.set(id, { name, input, ...(agentId && { agentId }) });
+            if (name === 'Agent') state.activeSubagents.set(id, agentId);
+            if (!hookLive) {
+              events.push({ t, e: 'step.tool', d: { turnId, index: state.stepCounter, at: idx, id, name } });
+              blocks.push({ at: idx, kind: 'tool', id, name, text: null, input: trim(input, 8000) });
+              if (name === 'Agent') {
+                events.push(...buildSubagentSpawnEvents({
+                  t: t + 1,
+                  toolUseId: id,
+                  agentId,
+                  name: input.name || 'Claude Helper',
+                  description: input.description || 'Subagent',
+                  prompt: input.prompt || '',
+                  type: input.subagent_type || 'subagent',
+                }));
+              }
             }
           } else if (b?.type === 'text' && b.text) {
             textOut += (textOut ? '\n' : '') + b.text;
           }
         });
-        if (blocks.length > 0) {
+        if (!hookLive && blocks.length > 0) {
           events.push({
             t,
             e: 'step.close',
             d: { turnId, index: state.stepCounter, agentId: null, stopReason: entry?.message?.stop_reason || 'end_turn', blocks },
           });
         }
-      } else {
-        textOut = extractTextFromContent(content);
       }
 
-      if (textOut.trim() && entry?.message?.stop_reason !== 'tool_use') {
+      const stopReason = entry?.message?.stop_reason;
+      if (textOut.trim() && stopReason != null && stopReason !== 'tool_use') {
         events.push({
           t,
           e: 'turn.complete',
@@ -261,46 +383,34 @@ export class ClaudeProvider {
     if (!entries.length) return null;
 
     const now = Date.now();
-    const rows = [];
-    const files = new Map();
-    const made = new Map();
-    let lastContext = null;
+    const acc = new HistoryAccumulator(now);
 
     for (const e of entries) {
       const t = Date.parse(e?.timestamp ?? '') || now;
       if (e?.type === 'user' && !e?.isMeta) {
         const text = extractTextFromContent(e?.message?.content);
-        if (text && !text.startsWith('<command-')) {
-          rows.push({ who: 'you', text: cut(text, 2000), ago: Math.max(0, (now - t) / 60000) });
-        }
+        if (text && !text.startsWith('<command-')) acc.addUser(text, t);
       } else if (e?.type === 'assistant') {
         const usage = e?.message?.usage;
         if (usage) {
           const total = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
-          lastContext = makeContextMeasure(total) ?? lastContext;
+          acc.setContext(makeContextMeasure(total));
         }
         const blocks = Array.isArray(e?.message?.content) ? e.message.content : [];
         let answer = '';
         for (const b of blocks) {
           if (b?.type === 'tool_use') {
             const [name, input] = canonicalizeTool(b.name, b.input);
-            const result = buildToolResult(name, input);
-            rows.push({ who: 'do', tool: name, input: trim(input, 800), result: trim(result, 800) });
-            if (input.file_path && (name === 'Write' || name === 'Edit')) {
-              files.set(input.file_path, { path: input.file_path, plus: 1, minus: 0, ...(name === 'Write' && { isNew: true }) });
-              if (name === 'Write') made.set(input.file_path, { path: input.file_path, at: t });
-            }
+            acc.addTool(name, input, null, t);
           } else if (b?.type === 'text' && b.text) {
             answer += (answer ? '\n' : '') + b.text;
           }
         }
-        if (answer.trim()) {
-          rows.push({ who: 'claude', text: cut(answer.trim(), 6000), ago: Math.max(0, (now - t) / 60000) });
-        }
+        if (answer.trim()) acc.addAssistant(answer.trim(), t, 6000);
       }
     }
 
-    return buildCanonicalHistoryBundle({
+    return acc.toBundle({
       id: canonicalId,
       providerId: 'claude',
       floor: state.floor,
@@ -308,10 +418,6 @@ export class ClaudeProvider {
       root: state.root,
       model: state.model,
       status: state.status,
-      rows,
-      files: [...files.values()],
-      made: [...made.values()],
-      context: lastContext,
     });
   }
 }

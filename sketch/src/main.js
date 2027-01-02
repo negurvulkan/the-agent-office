@@ -95,7 +95,7 @@ async function start() {
   showCard(W.layout);
   for (const [i, name] of names.entries()) {
     prog(0.6 * i / names.length); say(SAY[name] ?? zh`马上就好…`); await breathe();
-    try { const m = await code[name]; W.mods[name] = (await m.init(W)) ?? {}; if (name === 'gear') for (const k in W.mods.gear) if (k !== 'update') (W.mods.room ??= {})[k] = W.mods.gear[k]; } catch (e) { note(name, e); W.mods[name] = {}; }
+    try { const m = await code[name]; W.mods[name] = (await m.init(W)) ?? {}; liveMods = null; if (name === 'gear') for (const k in W.mods.gear) if (k !== 'update') (W.mods.room ??= {})[k] = W.mods.gear[k]; } catch (e) { note(name, e); W.mods[name] = {}; liveMods = null; }
     if (name === 'stage' && !W.renderer) return bootFail(zh`这个浏览器画不了三维画面。换新版 Edge 或 Chrome，或者在浏览器设置里打开"图形加速"再试`);
     if (['room', 'desks', 'gear', 'clawd'].includes(name)) W.mods.stage?.ready?.(W.scene);                    // 不等它：显卡驱动在别的线程编译，这边接着搭
   }
@@ -123,13 +123,15 @@ function late(h) {
   });
 }
 
-const live = () => ORDER.map(n => W.mods[n]).filter(m => m?.update);
+let liveMods = null;
+const live = () => (liveMods ??= ORDER.map(n => W.mods[n]).filter(m => m?.update));
 const bad = new Map();                                                       // 哪个模块连着出错几帧。偶尔一帧跳过就好，连着 30 帧才停它，并说一声
 export function step(dt, real = dt, ui = real) {
   W.dt = dt; W.t += dt; W.ut += ui; runJobs();                                  // W.ut：界面的时间，重演停住时照走。画得慢的电脑也照真时间走，不然刚出来那一下不收按键，会拖成好几秒
   for (const m of live()) {
+    if (!m.update) { liveMods = null; continue; }
     try { m.update(m === W.mods.player ? real : dt, W.t); if (bad.size) bad.delete(m); }      // 重演快进、暂停的时候，你的镜头照常
-    catch (e) { const n = (bad.get(m) ?? 0) + 1; bad.set(m, n); if (n === 1) note('update', e); if (n >= 30) { m.update = null; W.mods.ui?.banner?.(zh`画面出错了，刷新一下`); } }
+    catch (e) { const n = (bad.get(m) ?? 0) + 1; bad.set(m, n); if (n === 1) note('update', e); if (n >= 30) { m.update = null; liveMods = null; W.mods.ui?.banner?.(zh`画面出错了，刷新一下`); } }
   }
 }
 
@@ -147,8 +149,24 @@ function watch(gap, now) {
 // 收着鼠标转头时多画几帧才跟手，最多 120；但显卡至多忙一半，不跟客户端抢
 let quick = 0; bus.on('mouse', v => { if (v) quick ||= Math.min(120, Math.max(60, 500 / (W.mods.stage?.cost?.() ?? 9))); });
 // 慢帧账：你正看着的时候，哪一刻顿了超过十分之一秒、当时她在干什么、我们自己的代码占了几毫秒（剩下的是浏览器和显卡）。只记最近六十笔，存在这个窗口自己那儿，查卡顿时翻
-const slows = W.slows = []; let mine = 0, seen = false;
-function jot(gap) { slows.push([new Date().toTimeString().slice(0, 8), Math.round(gap), Math.round(mine), W.mods.director?.now ?? '']); if (slows.length > 60) slows.shift(); try { localStorage.setItem('cw-slow', JSON.stringify(slows)); } catch { /* 存不下就算了 */ } }
+const slows = W.slows = []; let mine = 0, seen = false, slowDirty = false, slowSaveTid = 0, lastSlowSave = 0;
+function flushSlows() {
+  slowSaveTid = 0;
+  if (!slowDirty) return;
+  slowDirty = false;
+  lastSlowSave = performance.now();
+  try { localStorage.setItem('cw-slow', JSON.stringify(slows)); } catch { /* 存不下就算了 */ }
+}
+function scheduleSlowSave() {
+  slowDirty = true;
+  if (slowSaveTid) return;
+  const delay = Math.max(250, 2000 - (performance.now() - lastSlowSave));
+  slowSaveTid = setTimeout(() => {
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(flushSlows, { timeout: 2000 });
+    else flushSlows();
+  }, delay);
+}
+function jot(gap) { slows.push([new Date().toTimeString().slice(0, 8), Math.round(gap), Math.round(mine), W.mods.director?.now ?? '']); if (slows.length > 60) slows.shift(); scheduleSlowSave(); }
 function loop(now) {
   requestAnimationFrame(loop);
   const cap = document.hasFocus() ? (W.fps ?? (W.mods.mouse?.on ? quick : 60)) : 30;                      // 300 Hz 的屏也只画该画的
@@ -159,7 +177,8 @@ function loop(now) {
   const t0 = performance.now(); if (!frozen) step(dt, real, Math.min(1, took));
   W.mods.stage.render(); (async () => { for (let i = 0; i < 8; i++) await null; mine = performance.now() - t0; })();      // 她的动作排在这一帧后头接着跑，也算我们的
 }
-addEventListener('visibilitychange', () => { seen = false; });      // 被挡住、收起来的时候本来就一帧不画，不算
+addEventListener('visibilitychange', () => { seen = false; if (document.hidden) flushSlows(); });      // 被挡住、收起来的时候本来就一帧不画，不算
+addEventListener('pagehide', flushSlows);
 requestAnimationFrame(loop);
 
 // 调试和截图用。截图时：CW.freeze() 停表，CW.skip(秒) 快进，CW.view(...) 摆镜头
@@ -179,5 +198,5 @@ window.CW = {
 };
 function applyHold() { const c = W.camera; c.position.copy(hold.p); c.lookAt(hold.t); if (c.fov !== hold.fov) { c.fov = hold.fov; c.updateProjectionMatrix(); } }
 bus.on('hero:fail', () => { if (open) W.mods.ui?.toast?.(W.mods.hero.lost()); });      // 你先进来了、她没来成；开门前就没读到的，由演示那边说
-bus.on('ready', () => { const f = W.mods.player; const u = f?.update; if (f) f.update = (dt, t) => { if (hold.on) applyHold(); else u?.call(f, dt, t); }; });
+bus.on('ready', () => { const f = W.mods.player; const u = f?.update; if (f) f.update = (dt, t) => { if (hold.on) applyHold(); else u?.call(f, dt, t); }; liveMods = null; });
 start();

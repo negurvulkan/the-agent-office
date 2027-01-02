@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -9,8 +9,9 @@ import {
   normalizeSessionId,
   PROVIDERS,
 } from '../host/providers/registry.mjs';
-import { buildCanonicalHistoryBundle, canonicalizeTool } from '../host/providers/base.mjs';
+import { buildCanonicalHistoryBundle, canonicalizeTool, makeContextMeasure, tailJsonlFile } from '../host/providers/base.mjs';
 import { summarizeClaudeEntries, ClaudeProvider } from '../host/providers/claude.mjs';
+import { AntigravityProvider } from '../host/providers/antigravity.mjs';
 import { summarizeCodexEntries, CodexProvider, parseCodexToolCall } from '../host/providers/codex.mjs';
 import { OpenCodeProvider } from '../host/providers/opencode.mjs';
 import { MultiProviderWatcher } from '../host/watcher.mjs';
@@ -18,6 +19,7 @@ import { createHostServer } from '../host/server.mjs';
 import { buildLaunchCommand, launchSession, shellQuote } from '../host/launcher.mjs';
 import { TerminalManager } from '../host/terminals.mjs';
 import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -114,7 +116,7 @@ test('CodexProvider summarizes and translates Codex JSONL sessions', () => {
   const state = { id: 'cx_rollout_1', emittedModel: '', toolMap: new Map(), stepCounter: 0 };
   for (const e of entries) prov.translateEntry(state, e, events, false);
   assert.ok(events.some((ev) => ev.e === 'session.model' && ev.d.model === 'gpt-5-codex'));
-  assert.ok(events.some((ev) => ev.e === 'permit' && ev.d.what === 'npm test'));
+  assert.ok(events.some((ev) => ev.e === 'permission.ask' && ev.d.tool === 'Bash' && ev.d.input?.command === 'npm test'));
 });
 
 test('CodexProvider handles Codex 0.180+ task_started, wrapper filtering, commentary, exec tool calls, and syncTerminalForSession', async () => {
@@ -187,6 +189,330 @@ test('CodexProvider handles Codex 0.180+ task_started, wrapper filtering, commen
   }
 });
 
+test('Codex status reflects the latest event when a scan reads several turn events', async (t) => {
+  const project = mkdtempSync(join(tmpdir(), 'tao-codex-status-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const file = join(project, 'rollout-status.jsonl');
+  const id = 'cx_rollout-status';
+  const event = (type, extra = {}) => ({ type: 'event_msg', payload: { type, ...extra } });
+
+  for (const hookLive of [false, true]) {
+    const watcher = new MultiProviderWatcher({ onSessionActive() {}, onEvents() {} });
+    watcher.providers.antigravity.discover = () => [];
+    watcher.providers.claude.discover = () => [];
+    watcher.providers.opencode.scan = async () => {};
+    watcher.providers.codex.discover = () => {
+      const { mtimeMs, size } = statSync(file);
+      return [{ id, rawId: 'rollout-status', transcriptPath: file, mtimeMs, size }];
+    };
+
+    const entries = [
+      { type: 'session_meta', payload: { cwd: project, title: 'Original title' } },
+      event('task_started'),
+    ];
+    const scan = async (...newEntries) => {
+      entries.push(...newEntries);
+      writeFileSync(file, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+      await watcher.scan();
+    };
+    const assertStatus = async (expected) => {
+      const [session] = watcher.getSessionShelf();
+      assert.equal(session.status, expected);
+      assert.equal(session.title, 'Original title');
+      const [past] = await watcher.getHistoryRows(id);
+      assert.equal(past.d.state, expected);
+    };
+
+    await scan();
+    if (hookLive) watcher.markHookActive(id, 'codex');
+    await scan(event('task_complete'), event('user_message', { message: 'A new request' }));
+    await assertStatus('busy');
+    await scan(event('task_started'), event('exec_approval_request', { command: ['npm', 'test'] }));
+    await assertStatus('wait');
+    await scan(event('task_started'), event('task_complete'));
+    await assertStatus('idle');
+  }
+});
+
+test('a Codex hook and rollout UUID share the reserved floor when the hook arrives first', async (t) => {
+  const project = mkdtempSync(join(tmpdir(), 'tao-codex-uuid-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const uuid = '01940abc-0000-7000-8000-000000000001';
+  const rolloutName = `rollout-2027-01-01T10-00-00-${uuid}`;
+  const file = join(project, rolloutName + '.jsonl');
+  const contents = JSON.stringify({ type: 'session_meta', payload: { id: uuid, cwd: project } }) + '\n';
+  writeFileSync(file, contents);
+
+  const replaced = [];
+  const watcher = new MultiProviderWatcher({
+    onSessionActive() {},
+    onEvents() {},
+    onPendingReplaced: (...ids) => replaced.push(ids),
+  });
+  watcher.providers.antigravity.discover = () => [];
+  watcher.providers.claude.discover = () => [];
+  watcher.providers.opencode.scan = async () => {};
+  const id = `cx_${uuid}`;
+  const pending = watcher.createPendingOffice({ provider: 'codex', cwd: project });
+  assert.equal(watcher.markHookActive(uuid.toUpperCase(), 'codex').id, id);
+
+  watcher.providers.codex.discover = () => [{
+    id: `cx_${rolloutName}`, rawId: rolloutName, transcriptPath: file, mtimeMs: 1, size: contents.length,
+  }];
+  await watcher.scan();
+  await watcher.scan();
+  assert.deepEqual(replaced, [[pending.id, id]]);
+  assert.deepEqual(watcher.getSessionShelf().map(s => [s.id, s.floor]), [[id, pending.floor]]);
+  assert.equal(watcher.getSessionMeta(id).resumeId, uuid);
+});
+
+test('parallel Codex launches in the same project cannot be reused by an ambiguous session ID', () => {
+  const tm = new TerminalManager({ spawnPty: () => Object.assign(new EventEmitter(), { kill() {} }) });
+  const watcher = new MultiProviderWatcher({
+    onSessionActive() {},
+    onEvents() {},
+    onPendingReplaced: (...args) => tm.retargetSessionId(...args),
+  });
+  const cwd = tmpdir();
+  for (let i = 0; i < 2; i++) {
+    const pending = watcher.createPendingOffice({ provider: 'codex', cwd });
+    tm.create({ floor: pending.floor, provider: 'codex', sessionId: pending.id, cwd, argv: ['codex'] });
+  }
+  watcher.assignFloor('cx_first', 'codex', cwd);
+  watcher.assignFloor('cx_second', 'codex', cwd);
+  assert.equal(tm.findManagedSessionTerminal('cx_first')?.resumeUncertain, true);
+  assert.equal(tm.findManagedSessionTerminal('cx_second')?.resumeUncertain, true);
+});
+
+test('Codex resume uses the known UUID and directory, reuses only managed tabs, and serializes restarts', async (t) => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'tao-resume-'));
+  t.after(() => rmSync(tmpHome, { recursive: true, force: true }));
+  const project = join(tmpHome, "two projects' shared directory");
+  mkdirSync(project);
+  const uuid = '01940abc-0000-7000-8000-000000000001';
+  const secondId = '01940abc-0000-7000-8000-000000000002';
+  const transcripts = [uuid, secondId].map((id, index) => {
+    const rawId = `rollout-2027-01-01T10-00-00-${id}`;
+    const transcriptPath = join(tmpHome, rawId + '.jsonl');
+    const entries = [
+      { type: 'session_meta', payload: { id, cwd: project, title: `Session ${index + 1}` } },
+      { type: 'event_msg', timestamp: new Date().toISOString(), payload: { type: index ? 'task_started' : 'task_complete' } },
+    ];
+    const contents = entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
+    writeFileSync(transcriptPath, contents);
+    return { id: `cx_${rawId}`, rawId, transcriptPath, mtimeMs: Date.now(), size: contents.length };
+  });
+  t.mock.method(CodexProvider.prototype, 'discover', () => transcripts);
+
+  const spawned = [];
+  const host = createHostServer({
+    home: tmpHome,
+    port: 0,
+    quiet: true,
+    checkProviderBinary: () => ({ available: true, binary: '/usr/local/bin/codex' }),
+    spawnPty: (options) => {
+      const proc = new EventEmitter();
+      proc.kill = () => {};
+      spawned.push({ ...options, proc });
+      return proc;
+    },
+  });
+  const info = await host.start();
+  try {
+    const base = `http://127.0.0.1:${info.port}`;
+    const entry = await fetch(`${base}/enter`, { method: 'POST', body: info.ticket });
+    const cookie = entry.headers.get('set-cookie').split(';')[0];
+    const post = (path, body) => fetch(base + path, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const id = `cx_${uuid}`;
+    const shelf = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } }).then(r => r.json());
+    const session = shelf.find(s => s.id === id);
+    assert.ok(session);
+    const shell = host.terminalManager.create({ floor: session.floor, provider: 'codex', sessionId: id, cwd: project });
+
+    const resume = (sessionId = id) => post('/term/resume', { sessionId, floor: 999, cwd: tmpHome, command: 'ignored' });
+    const responses = await Promise.all([resume(), resume()]);
+    assert.deepEqual(responses.map(r => r.status), [200, 200]);
+    const [opened, repeated] = await Promise.all(responses.map(r => r.json()));
+    assert.notEqual(opened.terminal.id, shell.id);
+    assert.equal(opened.terminal.id, repeated.terminal.id);
+    assert.equal(opened.terminal.floor, session.floor);
+    assert.equal(opened.terminal.cwd, project);
+    assert.equal(spawned.length, 2);
+    assert.deepEqual(spawned[1].argv, ['/usr/local/bin/codex', 'resume', '-C', project, uuid]);
+    assert.equal(spawned[1].command, '');
+
+    const busy = await resume(`cx_${secondId}`);
+    assert.equal(busy.status, 409);
+    assert.equal((await busy.json()).error, 'session_busy');
+    assert.equal((await resume('cx_unknown')).status, 404);
+    assert.equal(spawned.length, 2);
+
+    const close = await post(`/term/close?id=${opened.terminal.id}`, {});
+    assert.equal(close.status, 204);
+    const closing = await resume();
+    assert.equal(closing.status, 409);
+    assert.equal((await closing.json()).error, 'terminal_closing');
+    spawned[1].proc.emit('exit', 0);
+    assert.equal((await resume()).status, 200);
+    assert.equal(spawned.length, 3);
+    spawned[2].proc.emit('exit', 0);
+    rmSync(project, { recursive: true, force: true });
+    const missingDir = await resume();
+    assert.equal(missingDir.status, 409);
+    assert.equal((await missingDir.json()).error, 'invalid_cwd');
+    assert.equal(spawned.length, 3);
+  } finally {
+    await host.stop();
+  }
+});
+
+test('resume verifies each provider’s native session and skips desktop, active, and missing sessions', async (t) => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'tao-provider-resume-'));
+  t.after(() => rmSync(tmpHome, { recursive: true, force: true }));
+  const project = join(tmpHome, 'Project with spaces');
+  mkdirSync(project);
+  const timestamp = new Date(Date.now() - 60_000).toISOString();
+  const cliId = '01940abc-0000-7000-8000-000000000003';
+  const appId = '01940abc-0000-7000-8000-000000000004';
+  const claudeId = '01940abc-0000-7000-8000-000000000005';
+  const ocId = 'ses_native_123';
+
+  function transcript(rawId, prefix, entries) {
+    const transcriptPath = join(tmpHome, rawId + '.jsonl');
+    const contents = entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
+    writeFileSync(transcriptPath, contents);
+    return { id: `${prefix}_${rawId}`, rawId, transcriptPath, mtimeMs: Date.now(), size: contents.length };
+  }
+  const claudeRows = [transcript(claudeId, 'cc', [{
+    type: 'user', sessionId: appId, cwd: tmpHome, timestamp,
+    message: { content: 'Inherited conversation in a different project' },
+  }, {
+    type: 'user', sessionId: claudeId, cwd: project, timestamp,
+    message: { content: 'Existing task' },
+  }])];
+  t.mock.method(ClaudeProvider.prototype, 'discover', () => claudeRows);
+  t.mock.method(CodexProvider.prototype, 'discover', () => []);
+  const agRows = [
+    { ...transcript(cliId, 'ag', [{ type: 'USER_INPUT', cwd: project, created_at: timestamp, content: 'Existing task' }]), product: 'antigravity-cli' },
+    { ...transcript(appId, 'ag', [{ type: 'USER_INPUT', cwd: project, created_at: timestamp, content: 'App task' }]), product: 'antigravity' },
+  ];
+  t.mock.method(AntigravityProvider.prototype, 'discover', () => agRows);
+  const { DatabaseSync } = await import('node:sqlite');
+  const dbPath = join(tmpHome, 'opencode.db');
+  const db = new DatabaseSync(dbPath);
+  const previousDb = process.env.OPENCODE_DB;
+  process.env.OPENCODE_DB = dbPath;
+  t.after(() => {
+    if (previousDb === undefined) delete process.env.OPENCODE_DB;
+    else process.env.OPENCODE_DB = previousDb;
+    db.close();
+  });
+  db.exec(`
+    CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+  `);
+  db.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?)').run(ocId, 'OpenCode task', project, Date.parse(timestamp), Date.parse(timestamp));
+
+  const spawned = [];
+  const agBinary = join(tmpHome, 'agy');
+  writeFileSync(agBinary, '#!/bin/sh\n[ "$*" = "conversations list --limit 0" ] || exit 2\ncat "$(dirname "$0")/conversations"\n', { mode: 0o755 });
+  const setAgStatus = (status) => writeFileSync(join(tmpHome, 'conversations'), [
+    'ID  SIZE  LAST MODIFIED  STATUS  TITLE',
+    `${appId}  2.8 KB  2026-07-14 16:00  idle  ${cliId} idle`,
+    `${cliId}  19.5 KB  2026-07-14 16:01  ${status}  Existing task`,
+  ].join('\n'));
+  setAgStatus('active');
+  const host = createHostServer({
+    home: join(tmpHome, 'host'), port: 0, quiet: true,
+    checkProviderBinary: (provider) => ({ available: true, binary: `/cli/${provider}`, cliBinary: agBinary }),
+    spawnPty: (options) => {
+      const proc = Object.assign(new EventEmitter(), { kill() {} });
+      spawned.push({ ...options, proc });
+      return proc;
+    },
+  });
+  const info = await host.start();
+  try {
+    const base = `http://127.0.0.1:${info.port}`;
+    const enter = await fetch(`${base}/enter`, { method: 'POST', body: info.ticket });
+    const Cookie = enter.headers.get('set-cookie').split(';')[0];
+    const post = (path, body) => fetch(base + path, {
+      method: 'POST', headers: { Cookie, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const resume = (sessionId) => post('/term/resume', { sessionId, cwd: tmpHome });
+    const list = () => fetch(base + '/sessions', { headers: { Cookie } }).then((res) => res.json());
+    const waitForSession = async (id) => {
+      for (let i = 0; i < 50; i++) {
+        const found = (await list()).find((session) => session.id === id);
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.fail(`Missing session ${id}`);
+    };
+
+    const blockedApp = await resume(`ag_${appId}`);
+    assert.equal((await blockedApp.json()).error, 'desktop_conversation');
+    const activeAg = await resume(`ag_${cliId}`);
+    assert.equal((await activeAg.json()).error, 'session_busy');
+    const cliSession = await waitForSession(`ag_${cliId}`);
+    assert.equal(cliSession.terminalResume, true);
+    assert.equal((await waitForSession(`ag_${appId}`)).terminalResume, false);
+    setAgStatus('idle');
+
+    const ocSession = await waitForSession(`oc_${ocId}`);
+    const updatedAt = Date.now();
+    db.prepare('UPDATE session SET time_updated = ? WHERE id = ?').run(updatedAt, ocId);
+    db.prepare('INSERT INTO message VALUES (?, ?, ?)').run('msg_active', ocId, JSON.stringify({ role: 'user' }));
+    db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('prt_active', 'msg_active', ocId, '{}', updatedAt);
+    assert.equal((await (await resume(ocSession.id)).json()).error, 'session_busy');
+    db.prepare('DELETE FROM part WHERE id = ?').run('prt_active');
+    db.prepare('DELETE FROM message WHERE id = ?').run('msg_active');
+    const liveOc = await resume(ocSession.id);
+    assert.equal(liveOc.status, 200);
+    const ocTerminal = (await liveOc.json()).terminal;
+    assert.deepEqual(spawned.at(-1).argv, ['/cli/opencode', '--standalone', '--session', ocId, project]);
+    assert.deepEqual(spawned.at(-1).env, { OPENCODE_DB: dbPath });
+    const ocProc = spawned.at(-1).proc;
+    await post(`/term/close?id=${ocTerminal.id}`, {});
+    assert.equal((await (await resume(ocSession.id)).json()).error, 'terminal_closing');
+    ocProc.emit('exit', 0);
+    db.prepare('DELETE FROM session WHERE id = ?').run(ocId);
+    assert.equal((await (await resume(ocSession.id)).json()).error, 'session_unavailable');
+    assert.equal(spawned.length, 1);
+
+    const claude = await resume(`cc_${claudeId}`);
+    assert.equal(claude.status, 200);
+    assert.deepEqual(spawned.at(-1).argv, ['/cli/claude', '--resume', claudeId]);
+    assert.equal(spawned.at(-1).cwd, project);
+
+    const before = spawned.length;
+    const agResponses = await Promise.all([resume(cliSession.id), resume(cliSession.id)]);
+    assert.deepEqual(agResponses.map(r => r.status), [200, 200]);
+    const agTabs = await Promise.all(agResponses.map(r => r.json()));
+    assert.equal(agTabs[0].terminal.id, agTabs[1].terminal.id);
+    assert.equal(spawned.length, before + 1);
+    assert.deepEqual(spawned.at(-1).argv, [agBinary, '--conversation', cliId]);
+
+    const newClaude = await post('/sessions/new', { provider: 'claude', cwd: project, prompt: 'Start a task' }).then(r => r.json());
+    const [, flag, nativeUuid] = spawned.at(-1).argv;
+    assert.equal(flag, '--session-id');
+    assert.match(nativeUuid, /^[0-9a-f-]{36}$/);
+    assert.equal((await (await resume(newClaude.id)).json()).terminal.id, newClaude.terminalId);
+    claudeRows.push(transcript(nativeUuid, 'cc', [{ type: 'user', sessionId: nativeUuid, cwd: project, message: { content: 'Start a task' } }]));
+    const realClaude = await waitForSession(`cc_${nativeUuid}`);
+    assert.equal(realClaude.floor, newClaude.floor);
+    assert.equal((await (await resume(realClaude.id)).json()).terminal.id, newClaude.terminalId);
+  } finally {
+    await host.stop();
+  }
+});
+
 test('OpenCodeProvider reads SQLite session, message, and part tables cleanly', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const tmpDir = mkdtempSync(join(tmpdir(), 'tao-oc-'));
@@ -245,6 +571,50 @@ test('MultiProviderWatcher assigns persistent skyscraper floors across hooks and
   assert.equal(ccAgain.floor, 3);
 });
 
+test('a Claude hook arriving before its transcript keeps the reserved office floor', async (t) => {
+  const project = mkdtempSync(join(tmpdir(), 'tao-claude-floor-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const file = join(project, 'new-session.jsonl');
+  const id = 'cc_new-session';
+  writeFileSync(file, JSON.stringify({
+    type: 'user',
+    cwd: project,
+    message: { content: 'Start working' },
+  }) + '\n');
+
+  for (const initialScan of [true, false]) {
+    const replaced = [];
+    const watcher = new MultiProviderWatcher({
+      onEvents() {},
+      onSessionActive() {},
+      onPendingReplaced: (...ids) => replaced.push(ids),
+    });
+    watcher.providers.antigravity.discover = () => [];
+    watcher.providers.codex.discover = () => [];
+    watcher.providers.opencode.scan = async () => {};
+    watcher.providers.claude.discover = () => [];
+    if (!initialScan) await watcher.scan();
+
+    const otherOffice = watcher.createPendingOffice({ provider: 'claude', cwd: join(project, 'other') });
+    const pending = watcher.createPendingOffice({ provider: 'claude', cwd: project });
+    watcher.markHookActive('new-session', 'claude');
+    assert.deepEqual(replaced, []);
+
+    watcher.providers.claude.discover = () => [{
+      id, rawId: 'new-session', transcriptPath: file, mtimeMs: Date.now(), size: 1,
+    }];
+    await watcher.scan();
+    assert.deepEqual(replaced, [[pending.id, id]]);
+    assert.deepEqual(new Set(watcher.getSessionShelf().map((session) => session.id)), new Set([id, otherOffice.id]));
+    assert.equal(watcher.getSessionMeta(id).floor, pending.floor);
+    assert.equal((await watcher.getHistoryRows(id))[0].d.floor, pending.floor);
+
+    assert.equal(watcher.markHookActive('new-session', 'claude').floor, pending.floor);
+    await watcher.scan();
+    assert.deepEqual(replaced, [[pending.id, id]]);
+  }
+});
+
 test('server serves /providers, /sessions, and /src/phone.js safely', async () => {
   const tmpHome = mkdtempSync(join(tmpdir(), 'tao-srv-'));
   const host = createHostServer({ home: tmpHome, port: 0, quiet: true });
@@ -279,7 +649,7 @@ test('launcher safely quotes args, detects missing binaries, and launches mocked
     prompt: "fix 'bug'",
     binPath: '/usr/local/bin/claude',
   });
-  assert.equal(claudeCmd.command, "cd '/tmp/my repo' && '/usr/local/bin/claude' 'fix '\\''bug'\\'''");
+  assert.equal(claudeCmd.command, "cd '/tmp/my repo' && '/usr/local/bin/claude' -- 'fix '\\''bug'\\'''");
 
   const missing = launchSession({
     provider: 'codex',
@@ -312,7 +682,7 @@ test('launcher safely quotes args, detects missing binaries, and launches mocked
   assert.ok(capturedPlan?.command.includes('Write unit tests'));
 });
 
-test('MultiProviderWatcher inherits pending floor and POST /sessions/new creates a live floor', async () => {
+test('POST /sessions/new reserves a Claude floor that follows the session in the live feed and terminal', async (t) => {
   const replaced = [];
   const watcher = new MultiProviderWatcher({
     onEvents: () => {},
@@ -328,13 +698,17 @@ test('MultiProviderWatcher inherits pending floor and POST /sessions/new creates
 
   const tmpHome = mkdtempSync(join(tmpdir(), 'tao-new-'));
   const tmpProj = mkdtempSync(join(tmpdir(), 'tao-proj-'));
+  const transcripts = [];
+  t.mock.method(ClaudeProvider.prototype, 'discover', () => transcripts);
   const host = createHostServer({
     home: tmpHome,
     port: 0,
     quiet: true,
     checkProviderBinary: () => ({ available: true, binary: '/usr/local/bin/claude' }),
     launchRunner: () => ({ launched: true }),
+    spawnPty: () => Object.assign(new EventEmitter(), { kill() {} }),
   });
+  const feedController = new AbortController();
   const info = await host.start();
   try {
     const base = `http://127.0.0.1:${info.port}`;
@@ -355,7 +729,47 @@ test('MultiProviderWatcher inherits pending floor and POST /sessions/new creates
     const shelfRes = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } });
     const shelf = await shelfRes.json();
     assert.ok(shelf.some((s) => s.id === created.id && s.floor === created.floor));
+
+    const terminal = host.terminalManager.create({ sessionId: created.id, floor: created.floor, cwd: tmpProj });
+    const feed = await fetch(`${base}/feed`, {
+      headers: { Cookie: cookie },
+      signal: AbortSignal.any([feedController.signal, AbortSignal.timeout(5000)]),
+    });
+    assert.equal(feed.status, 200);
+    const hook = await fetch(`${base}/rows?s=real-session&p=claude`, {
+      method: 'POST',
+      headers: { 'x-key': info.key },
+      body: JSON.stringify({ e: 'session.state', d: { status: 'busy' } }) + '\n',
+    });
+    assert.equal(hook.status, 200);
+
+    const id = 'cc_real-session';
+    const file = join(tmpProj, 'real-session.jsonl');
+    const contents = JSON.stringify({ type: 'user', cwd: tmpProj, message: { content: 'Inspect repo' } }) + '\n';
+    writeFileSync(file, contents);
+    transcripts.push({ id, rawId: 'real-session', transcriptPath: file, mtimeMs: Date.now(), size: contents.length });
+
+    const reader = feed.body.pipeThrough(new TextDecoderStream()).getReader();
+    let feedText = '';
+    let past;
+    while (!past) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false, 'feed closed before Claude received the inherited floor');
+      feedText += value;
+      const prefix = `${id}\t`;
+      past = feedText.split('\n').slice(0, -1)
+        .filter((line) => line.startsWith(prefix))
+        .map((line) => JSON.parse(line.slice(prefix.length)))
+        .find((event) => event.e === 'past' && event.d.on);
+    }
+    assert.equal(past.d.floor, created.floor);
+    assert.ok(feedText.includes(JSON.stringify({ off: created.id, why: 'end', replacedBy: id })));
+    assert.equal(host.rooms.has(created.id), false);
+    assert.equal(host.terminalManager.list().find((item) => item.id === terminal.id).sessionId, id);
+    const updatedShelf = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } }).then((res) => res.json());
+    assert.deepEqual(updatedShelf.filter((s) => s.id === id || s.id === created.id).map((s) => [s.id, s.floor]), [[id, created.floor]]);
   } finally {
+    feedController.abort();
     await host.stop();
     rmSync(tmpHome, { recursive: true, force: true });
     rmSync(tmpProj, { recursive: true, force: true });
@@ -384,7 +798,6 @@ test('pty-runner.py spawns a real pseudo-terminal and emits JSON data + exit fra
 });
 
 test('host serves vendored xterm ESM assets and manages multi-tab sidebar terminals per floor', async () => {
-  const { EventEmitter } = await import('node:events');
   const { PassThrough } = await import('node:stream');
   const tmpHome = mkdtempSync(join(tmpdir(), 'tao-term-'));
   const tmpProj = mkdtempSync(join(tmpdir(), 'tao-term-proj-'));
@@ -475,4 +888,262 @@ test('host serves vendored xterm ESM assets and manages multi-tab sidebar termin
     rmSync(tmpHome, { recursive: true, force: true });
     rmSync(tmpProj, { recursive: true, force: true });
   }
+});
+
+test('avatar catalog, provider defaults, and /avatars endpoint discover bundled VRMs cleanly', async () => {
+  const {
+    BUILTIN_AVATARS,
+    mergeAvatarList,
+    providerDefaultAvatar,
+    resolveAvatarEntry,
+  } = await import('../sketch/src/avatars.js');
+
+  assert.ok(BUILTIN_AVATARS.length >= 6);
+  assert.equal(providerDefaultAvatar('antigravity'), 'mira');
+  assert.equal(providerDefaultAvatar('claude'), 'claude-chan');
+  assert.equal(providerDefaultAvatar('codex'), 'cyberpal');
+  assert.equal(providerDefaultAvatar('opencode'), 'botbunny');
+
+  const merged = mergeAvatarList([
+    { id: 'cyberpal', name: 'Cyberpal VRM', license: 'CC0' },
+    { id: 'custom-bot', name: 'Custom Bot', author: 'User', license: 'CC0' },
+  ]);
+  assert.equal(resolveAvatarEntry(merged, 'cyberpal').name, 'Cyberpal');
+  assert.equal(resolveAvatarEntry(merged, 'custom-bot').file, './hero/custom-bot.vrm');
+
+  const tmpHome = mkdtempSync(join(tmpdir(), 'tao-av-home-'));
+  const host = createHostServer({ home: tmpHome, noWindow: true, port: 0, quiet: true, autoWatch: false });
+  try {
+    const info = await host.start();
+    const base = `http://127.0.0.1:${info.port}`;
+    const enterRes = await fetch(`${base}/enter`, { method: 'POST', body: info.ticket });
+    assert.equal(enterRes.status, 204);
+    const cookie = enterRes.headers.get('set-cookie').split(';')[0];
+
+    const avRes = await fetch(`${base}/avatars`, { headers: { Cookie: cookie } });
+    assert.equal(avRes.status, 200);
+    const avJson = await avRes.json();
+    const ids = new Set(avJson.avatars.map((a) => a.id));
+    for (const reqId of ['claude-chan', 'mira', 'cyberpal', 'botbunny', 'agnes', 'olivia']) {
+      assert.ok(ids.has(reqId), `Expected bundled avatar ${reqId}`);
+    }
+
+    const vrmRes = await fetch(`${base}/hero/cyberpal.vrm`, { headers: { Cookie: cookie } });
+    assert.equal(vrmRes.status, 200);
+    const buf = Buffer.from(await vrmRes.arrayBuffer());
+    assert.equal(buf.subarray(0, 4).toString('ascii'), 'glTF');
+  } finally {
+    await host.stop();
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('normalizeSessionId guards empty/whitespace IDs and makeContextMeasure populates tokens/window', async () => {
+  assert.deepEqual(normalizeSessionId('', 'claude').id, 'cc_default');
+  assert.deepEqual(normalizeSessionId('   ', 'claude').id, 'cc_default');
+  assert.deepEqual(normalizeSessionId('cc_', 'claude').id, 'cc_default');
+
+  const ctx = makeContextMeasure(50_000, 200_000);
+  assert.equal(ctx.tokens, 50_000);
+  assert.equal(ctx.window, 200_000);
+  assert.equal(ctx.used, 50_000);
+  assert.equal(ctx.limit, 200_000);
+  assert.equal(ctx.pct, 0.25);
+});
+
+test('tailJsonlFile tails incrementally, defers partial lines, and resets on truncation', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tao-tail-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'log.jsonl');
+  const state = { byteOffset: 0, ino: null };
+
+  writeFileSync(file, '{"a":1}\n{"b":');
+  const first = tailJsonlFile(file, state);
+  assert.equal(first.reset, false);
+  assert.deepEqual(first.entries, [{ a: 1 }]);
+  assert.equal(state.byteOffset, Buffer.byteLength('{"a":1}\n'));
+
+  appendFileSync(file, '2}\n');
+  const second = tailJsonlFile(file, state);
+  assert.equal(second.reset, false);
+  assert.deepEqual(second.entries, [{ b: 2 }]);
+
+  // Truncate/shrink file resets offset to 0
+  writeFileSync(file, '{"c":3}\n');
+  const third = tailJsonlFile(file, state);
+  assert.equal(third.reset, true);
+  assert.deepEqual(third.entries, [{ c: 3 }]);
+});
+
+test('ClaudeProvider and CodexProvider maintain internal state under hookLive and emit canonical events', () => {
+  const claude = new ClaudeProvider();
+  const cState = { id: 'cc_hl', stepCounter: 0, emittedModel: '', toolMap: new Map(), activeSubagents: new Map() };
+  const cEvents = [];
+  // Partial streaming message with stop_reason: null must NOT emit turn.complete
+  claude.translateEntry(cState, {
+    type: 'assistant',
+    timestamp: '2027-01-01T12:00:00Z',
+    message: {
+      model: 'claude-sonnet-4-5',
+      stop_reason: null,
+      content: [{ type: 'text', text: 'Streaming...' }],
+    },
+  }, cEvents, false);
+  assert.equal(cEvents.some((e) => e.e === 'turn.complete'), false);
+
+  // Under hookLive, toolMap and activeSubagents still update for background Agent
+  const hlEvents = [];
+  claude.translateEntry(cState, {
+    type: 'assistant',
+    timestamp: '2027-01-01T12:00:01Z',
+    message: {
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: 'tu_hl_bg', name: 'Agent', input: { run_in_background: true, description: 'BG' } }],
+    },
+  }, hlEvents, true);
+  assert.ok(cState.toolMap.has('tu_hl_bg'));
+  assert.ok(cState.activeSubagents.has('tu_hl_bg'));
+  assert.equal(hlEvents.some((e) => e.e === 'step.open'), false);
+
+  claude.translateEntry(cState, {
+    type: 'user',
+    timestamp: '2027-01-01T12:00:02Z',
+    message: { content: [{ type: 'tool_result', tool_use_id: 'tu_hl_bg', content: 'agentId: bg_hl_1' }] },
+  }, hlEvents, true);
+  assert.equal(cState.activeSubagents.has('tu_hl_bg'), false);
+  assert.equal(cState.activeSubagents.get('bg_hl_1'), 'sub_tu_hl_bg');
+
+  // CodexProvider under hookLive keeps toolMap, aliases, activeSubagents, and resets activeTurnId
+  const codex = new CodexProvider();
+  const xState = { id: 'cx_hl', stepCounter: 0, emittedModel: '', toolMap: new Map(), activeSubagents: new Map(), agentIdAliases: new Map(), activeTurnId: 't1' };
+  const xEvents = [];
+  codex.translateEntry(xState, {
+    type: 'response_item',
+    timestamp: '2027-01-01T12:00:00Z',
+    payload: { type: 'function_call', call_id: 'c_sa', name: 'spawn_agent', arguments: '{"agent_type":"explorer"}' },
+  }, xEvents, true);
+  assert.ok(xState.toolMap.has('c_sa'));
+  assert.ok(xState.activeSubagents.has('sub_c_sa'));
+  assert.equal(xEvents.some((e) => e.e === 'step.open'), false);
+
+  codex.translateEntry(xState, {
+    type: 'event_msg',
+    timestamp: '2027-01-01T12:00:05Z',
+    payload: { type: 'turn_aborted', reason: 'user_interrupt' },
+  }, xEvents, true);
+  assert.equal(xState.activeTurnId, '');
+  assert.equal(xState.activeSubagents.size, 0);
+  assert.ok(xEvents.some((e) => e.e === 'interrupt'));
+  assert.equal(xEvents.some((e) => e.e === 'stop'), false);
+});
+
+test('OpenCodeProvider emits session.measure, handles streaming text, avoids LIMIT 25 parent crowding, and ignores hookLive drops', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'tao-oc-adv-'));
+  const prevData = process.env.OPENCODE_DATA;
+  const prevDb = process.env.OPENCODE_DB;
+  delete process.env.OPENCODE_DB;
+  process.env.OPENCODE_DATA = tmpDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.OPENCODE_DATA;
+    else process.env.OPENCODE_DATA = prevData;
+    if (prevDb !== undefined) process.env.OPENCODE_DB = prevDb;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const db = new DatabaseSync(join(tmpDir, 'opencode.db'));
+  db.exec(`
+    CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+  `);
+
+  const t0 = Date.now() - 50_000;
+  db.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)').run('ses_top', null, 'Parent Session', '/tmp/p', t0, t0);
+  // Insert 30 newer child sessions so naive LIMIT 25 would crowd out ses_top
+  for (let i = 0; i < 30; i++) {
+    db.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)').run(`ses_c_${i}`, 'ses_top', `Child ${i}`, '/tmp/p', t0 + i + 1, t0 + i + 1);
+  }
+
+  const prov = new OpenCodeProvider();
+  const active = [];
+  const emitted = [];
+  const hooks = {
+    assignFloor: () => 2,
+    onSessionActive: (s) => active.push(s.id),
+    onEvents: (_s, evs) => emitted.push(...evs),
+  };
+
+  await prov.scan(hooks);
+  assert.ok(active.includes('oc_ses_top'));
+
+  // Mark hookLive active, then stream an incomplete assistant text part with advancing tokens
+  prov.markHookActive('oc_ses_top');
+  const t1 = Date.now();
+  db.prepare('INSERT INTO message VALUES (?, ?, ?)').run(
+    'msg_stream',
+    'ses_top',
+    JSON.stringify({ role: 'assistant', time: { created: t1 }, tokens: { input: 1200, cache: { read: 300 } } }),
+  );
+  db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run(
+    'prt_stream',
+    'msg_stream',
+    'ses_top',
+    JSON.stringify({ type: 'text', text: 'Partial' }),
+    t1,
+  );
+  db.prepare('UPDATE session SET time_updated = ? WHERE id = ?').run(t1, 'ses_top');
+  await prov.scan(hooks);
+
+  // Streaming text must NOT emit turn.complete yet, while session.measure emits
+  assert.equal(emitted.some((e) => e.e === 'turn.complete'), false);
+  assert.ok(emitted.some((e) => e.e === 'session.measure' && e.d.context.tokens === 1500));
+
+  // Complete the message and advance tokens
+  const t2 = t1 + 500;
+  db.prepare('UPDATE message SET data = ? WHERE id = ?').run(
+    JSON.stringify({ role: 'assistant', time: { created: t1, completed: t2 }, tokens: { input: 1400, cache: { read: 600 } } }),
+    'msg_stream',
+  );
+  db.prepare('UPDATE part SET data = ? WHERE id = ?').run(
+    JSON.stringify({ type: 'text', text: 'Final answer ready.' }),
+    'prt_stream',
+  );
+  db.prepare('UPDATE session SET time_updated = ? WHERE id = ?').run(t2, 'ses_top');
+  await prov.scan(hooks);
+  db.close();
+
+  assert.ok(emitted.some((e) => e.e === 'turn.complete' && e.d.answer === 'Final answer ready.'));
+  assert.ok(emitted.some((e) => e.e === 'session.measure' && e.d.context.tokens === 2000));
+});
+
+test('MultiProviderWatcher getSessionMeta is read-only, prunes expired pending offices, and respects stop() after await', async () => {
+  const active = [];
+  const watcher = new MultiProviderWatcher({
+    onSessionActive: (id) => active.push(id),
+    onEvents: () => {},
+  });
+  const meta = watcher.getSessionMeta('never-seen', 'claude');
+  assert.equal(meta.floor, null);
+  assert.equal(watcher.floorMap.has('cc_never-seen'), false);
+  assert.equal(watcher.nextFloor, 2);
+
+  const pending = watcher.createPendingOffice({ provider: 'claude', cwd: '/tmp/exp' });
+  watcher.pendingOffices.get(pending.id).createdAt = Date.now() - 200_000;
+  watcher.pruneExpiredPending();
+  assert.equal(watcher.pendingOffices.has(pending.id), false);
+  assert.equal(watcher.sessions.has(pending.id), false);
+  assert.equal(watcher.floorMap.has(pending.id), false);
+
+  watcher.providers.antigravity.discover = () => [];
+  watcher.providers.claude.discover = () => [];
+  watcher.providers.codex.discover = () => [];
+  watcher.providers.opencode.scan = async (hooks) => {
+    await new Promise((r) => setTimeout(r, 20));
+    hooks.onSessionActive({ id: 'oc_late', provider: 'opencode', lastTimestamp: Date.now() });
+  };
+  const scanPromise = watcher.scan();
+  watcher.stop();
+  await scanPromise;
+  assert.equal(active.length, 0);
 });

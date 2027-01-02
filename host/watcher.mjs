@@ -28,41 +28,66 @@ export class MultiProviderWatcher {
     this.sessions = new Map(); // canonicalId -> state
     this.pendingOffices = new Map(); // pendingId -> { id, provider, root, floor, createdAt, rows }
     this.floorMap = new Map(); // canonicalId -> floor number (>= 2)
+    this.hookFirstSeen = new Map(); // Hooks seen before the provider's session record
     this.nextFloor = 2;
     this.timer = null;
     this.scanning = false;
+    this.stopped = false;
     this.initialScanDone = false;
   }
 
-  assignFloor(id, providerId = null, root = '') {
+  pruneExpiredPending(now = Date.now()) {
+    for (const [pid, pending] of this.pendingOffices) {
+      if (now - pending.createdAt > 180_000) {
+        this.pendingOffices.delete(pid);
+        this.sessions.delete(pid);
+        this.floorMap.delete(pid);
+      }
+    }
+  }
+
+  assignFloor(id, providerId = null, root = '', startedAt = 0) {
     const existing = this.floorMap.get(id);
-    if (existing != null) return existing;
+    const hookSeenAt = providerId ? this.hookFirstSeen.get(id) : undefined;
+    const resolvingHookFloor = hookSeenAt !== undefined && !!root;
+    if (existing != null && !resolvingHookFloor) return existing;
+    if (resolvingHookFloor) this.hookFirstSeen.delete(id);
 
     if (providerId && !id.includes('_pending_')) {
       const now = Date.now();
+      this.pruneExpiredPending(now);
+      const candidates = [];
       for (const [pid, pending] of this.pendingOffices) {
         if (pending.provider !== providerId) continue;
-        if (now - pending.createdAt > 180_000) {
-          this.pendingOffices.delete(pid);
-          continue;
+        if (pending.expectedId && pending.expectedId !== id) continue;
+        if (!pending.expectedId && hookSeenAt !== undefined && pending.createdAt > hookSeenAt) continue;
+        if (!pending.expectedId && startedAt && pending.createdAt > startedAt) continue;
+        if (!pending.root || pending.root === root || (!root && pending.expectedId === id)) {
+          candidates.push(pending);
         }
-        if (!pending.root || !root || pending.root === root) {
-          this.pendingOffices.delete(pid);
-          this.sessions.delete(pid);
-          this.floorMap.delete(pid);
-          this.floorMap.set(id, pending.floor);
-          this.onPendingReplaced?.(pid, id);
-          return pending.floor;
+      }
+      if (candidates.length) {
+        const exact = candidates.find((candidate) => candidate.expectedId === id);
+        const { id: pendingId, floor } = exact ?? candidates[0];
+        this.pendingOffices.delete(pendingId);
+        this.sessions.delete(pendingId);
+        this.floorMap.delete(pendingId);
+        this.floorMap.set(id, floor);
+        if (!exact && candidates.length > 1) {
+          this.onPendingReplaced?.(pendingId, id, candidates.map((pending) => pending.id));
+        } else {
+          this.onPendingReplaced?.(pendingId, id);
         }
+        return floor;
       }
     }
 
-    const floor = this.nextFloor++;
+    const floor = existing ?? this.nextFloor++;
     this.floorMap.set(id, floor);
     return floor;
   }
 
-  createPendingOffice({ provider: providerHint, cwd = '', title = '', prompt = '' }) {
+  createPendingOffice({ provider: providerHint, cwd = '', title = '', prompt = '', expectedId }) {
     const prov = getProvider(providerHint);
     const id = `${prov.prefix}_pending_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const floor = this.assignFloor(id);
@@ -100,17 +125,19 @@ export class MultiProviderWatcher {
         rows,
       }),
     };
-    this.pendingOffices.set(id, { id, provider: prov.id, root: cwd, floor, createdAt: Date.now() });
+    this.pendingOffices.set(id, { id, provider: prov.id, root: cwd, floor, expectedId, createdAt: Date.now() });
     this.sessions.set(id, state);
     return state;
   }
 
   start() {
+    this.stopped = false;
     this.scan();
     this.timer = setInterval(() => this.scan(), 600);
   }
 
   stop() {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -123,6 +150,8 @@ export class MultiProviderWatcher {
 
     let state = this.sessions.get(id);
     if (!state) {
+      const now = Date.now();
+      this.hookFirstSeen.set(id, now);
       state = {
         id,
         rawId,
@@ -136,7 +165,7 @@ export class MultiProviderWatcher {
         root: meta.root || '',
         title: meta.title || (meta.root ? basename(meta.root) : provider.name),
         model: meta.model || '',
-        lastTimestamp: Date.now(),
+        lastTimestamp: now,
         status: meta.status || 'busy',
       };
       this.sessions.set(id, state);
@@ -151,26 +180,29 @@ export class MultiProviderWatcher {
   }
 
   async scan() {
-    if (this.scanning) return;
+    if (this.scanning || this.stopped) return;
     this.scanning = true;
     try {
+      this.pruneExpiredPending();
       const initialBatch = [];
       const hooks = {
-        assignFloor: (id, providerId, root) => (this.initialScanDone ? this.assignFloor(id, providerId, root) : null),
+        assignFloor: (id, providerId, root, startedAt) => (this.initialScanDone ? this.assignFloor(id, providerId, root, startedAt) : null),
         onSessionActive: (state) => {
+          if (this.stopped) return;
           this.sessions.set(state.id, state);
           if (!this.initialScanDone) {
             initialBatch.push(state);
             return;
           }
           if (state.id && !state.pending) {
-            state.floor = this.assignFloor(state.id, state.provider, state.root);
+            state.floor = this.assignFloor(state.id, state.provider, state.root, state.startedAt);
           }
           this.onSessionActive(state.id, state);
         },
         onEvents: (state, events) => {
+          if (this.stopped) return;
           if (state.id && !state.pending) {
-            state.floor = this.assignFloor(state.id, state.provider, state.root);
+            state.floor = this.assignFloor(state.id, state.provider, state.root, state.startedAt);
           }
           this.sessions.set(state.id, state);
           this.onEvents(state.id, events, state);
@@ -181,12 +213,13 @@ export class MultiProviderWatcher {
       this.providers.claude.scan(hooks);
       this.providers.codex.scan(hooks);
       await this.providers.opencode.scan(hooks);
+      if (this.stopped) return;
 
       if (!this.initialScanDone) {
         this.initialScanDone = true;
         initialBatch.sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0));
         for (const state of initialBatch) {
-          state.floor = this.assignFloor(state.id, state.provider, state.root);
+          state.floor = this.assignFloor(state.id, state.provider, state.root, state.startedAt);
           this.onSessionActive(state.id, state);
         }
       }
@@ -207,11 +240,11 @@ export class MultiProviderWatcher {
       accent: provider.accent,
       layout: provider.layout,
       canReply: provider.canReply,
-      floor: this.assignFloor(id),
+      floor: this.floorMap.get(id) ?? null,
       root: '',
       title: provider.name,
       model: '',
-      lastTimestamp: Date.now(),
+      lastTimestamp: 0,
       status: 'idle',
     };
   }
@@ -230,7 +263,7 @@ export class MultiProviderWatcher {
     return buildCanonicalHistoryBundle({
       id: meta.id,
       providerId: meta.provider,
-      floor: meta.floor,
+      floor: meta.floor ?? 2,
       title: meta.title,
       root: meta.root,
       model: meta.model,
@@ -252,6 +285,7 @@ export class MultiProviderWatcher {
       layout: s.layout,
       floor: s.floor,
       canReply: s.canReply,
+      terminalResume: s.provider !== 'antigravity' || s.product === 'antigravity-cli',
       model: s.model || '',
       status: s.status || 'idle',
       title: s.title || (s.root ? basename(s.root) : s.providerLabel),
@@ -267,10 +301,14 @@ export class MultiProviderWatcher {
     }
     return detectInstalledProviders().map((p) => {
       const bin = checkProviderBinary(p.id);
+      const cliAvailable = p.id === 'antigravity' ? !!(bin.cliBinary || bin.cliAvailable) : !!bin.available;
       return {
         ...p,
         cliInstalled: bin.available,
+        cliBinaryAvailable: cliAvailable,
+        appInstalled: p.id === 'antigravity' ? !!bin.appAvailable : false,
         binary: bin.binary,
+        cliBinary: bin.cliBinary || null,
         sessions: counts.get(p.id) ?? 0,
       };
     });

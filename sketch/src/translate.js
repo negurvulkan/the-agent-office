@@ -410,8 +410,8 @@ export function translator(push, meta = {}) {
     'agent.report'(d) { leave(d.agentId, d.status === 'completed' ? 'done' : d.status === 'stopped' ? 'stop' : 'fail', d.text); },
     'agent.look'(d) { const c = crew.get(d.id); if (c && !c.over && d.tokenCount > (c.tok ?? 0)) doing(d.id, c.tool ?? 'think', c.text ?? '', d.tokenCount); },
     'session.measure'(d) {
-      const c = d.context, e = {}; room = c?.window ?? room;
-      if (c?.window && c.tokens != null) e.ctx = { pct: c.tokens / c.window };      // 还没回过一次话、刚压缩完：客户端也不知道用了多少
+      const c = d.context, e = {}, win = c?.window ?? c?.limit, tok = c?.tokens ?? c?.used; room = win ?? room;
+      if (win && tok != null) e.ctx = { pct: tok / win };      // 还没回过一次话、刚压缩完：客户端也不知道用了多少
       if (d.rateLimits?.length) { limits = d.rateLimits.map(x => ({ ...x, hit: !!limits.find(o => o.hit && o.kind === x.kind && o.resetsAt === x.resetsAt && x.percentUsed >= o.percentUsed) })); if (fresh()) halt(); fuel(now, e); }
       send('meter', e); again();                                                   // 满了的消息，可能比"出错"晚一步才到
     },

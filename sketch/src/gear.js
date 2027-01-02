@@ -3,6 +3,7 @@
 import { THREE, W, bus, PAL, FONT, add, group, contact, canvasTex, needFont, roundRect, color, clamp, damp, lerp, ease, tween, numByTime, rng, v3, fewer } from 'cw/core.js';
 import { zh, EN } from 'cw/lang.js';
 import { Kit, surf, roundShape } from 'cw/kit.js';
+import { PROPS } from 'cw/layout-kit.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
@@ -130,21 +131,62 @@ export async function init() {
   const ctx = { K, root, print, printMat };
 
   const goods = makeGoods(ctx), vend = makeVend(I.vend, ctx), stack = makeStack(ctx);
-  const board = makeSessions(I.sessions, ctx), flow = makeFlow(I.flow, ctx), lift = makeLift(I.lift, ctx); K.done();
+  const board = makeSessions(I.sessions, ctx), flow = makeFlow(I.flow, ctx), lift = makeLift(I.lift, ctx), bulletin = makeBulletin(I.lift, ctx); K.done();
 
   solid(I.vend);
   const box = (o, h, y = L.floorY(o.x, o.z)) => [-1, 1].flatMap(s => [-1, 1].flatMap(t => [0, h].map(k => worldOf(o, s * o.w / 2, y + k, t * o.d / 2))));
+  const sized = o => o ? ({ ...o, w: o.w ?? PROPS[o.k]?.w ?? 1.8, d: o.d ?? PROPS[o.k]?.d ?? 0.65, h: o.h ?? PROPS[o.k]?.h ?? 1.0 }) : null;
+  const pantryProp = sized(L.props.find(p => p.k === 'pantry'));
+  const printerProp = sized(L.props.find(p => p.k === 'printer'));
+  let errandWishStation = null;
+  const sayStations = () => {
+    if (pantryProp) {
+      const py = L.floorY(pantryProp.x, pantryProp.z);
+      label('pantry', {
+        text: zh.of('sign')`茶水间`,
+        sub: errandWishStation === 'pantry' ? zh`等待点单 · 按 E` : zh`按 E 做饮品或点心`,
+        state: errandWishStation === 'pantry' ? 'run' : null,
+        pos: worldOf(pantryProp, 0, py + (pantryProp.tall ?? 2.2) + 0.14, pantryProp.d / 2 + 0.04).toArray(),
+        ry: pantryProp.ry ?? 0,
+        h: 0.14,
+        near: errandWishStation === 'pantry' ? 9 : 4.2,
+      });
+    }
+    if (printerProp) {
+      const ry = L.floorY(printerProp.x, printerProp.z);
+      label('printer', {
+        text: zh.of('sign')`打印区`,
+        sub: errandWishStation === 'printer' ? zh`需要取纸 · 按 E` : zh`按 E 领取文件`,
+        state: errandWishStation === 'printer' ? 'run' : null,
+        pos: worldOf(printerProp, 0, ry + printerProp.h + 0.24, printerProp.d / 2 + 0.04).toArray(),
+        ry: printerProp.ry ?? 0,
+        h: 0.14,
+        near: errandWishStation === 'printer' ? 9 : 4.2,
+      });
+    }
+  };
+
   hot('vend', zh.of('去看')`贩卖机`, zh`看看`, worldOf(I.vend, 0, L.floorY(I.vend.x, I.vend.z) + 1.1, I.vend.d / 2), 1.7, box(I.vend, I.vend.h));
+  if (pantryProp) {
+    const py = L.floorY(pantryProp.x, pantryProp.z);
+    hot('pantry', zh.of('sign')`茶水间`, zh`看看`, worldOf(pantryProp, 0, py + 1.05, pantryProp.d / 2), 2.1, box(pantryProp, 1.5, py));
+  }
+  if (printerProp) {
+    const ry = L.floorY(printerProp.x, printerProp.z);
+    hot('printer', zh.of('sign')`打印区`, zh`看看`, worldOf(printerProp, 0, ry + 0.95, printerProp.d / 2), 1.9, box(printerProp, printerProp.h, ry));
+  }
   hot('stack', zh.of('去看')`纸堆`, zh`看看`, stack.pos.clone().setY(stack.pos.y + 0.1), 1.5);
   hot('sessions', zh.of('去看')`会话牌`, zh`看看`, v3(I.sessions.x, I.sessions.y, I.sessions.z), 1.8);
   hot('lift', zh.of('去看')`电梯`, zh.of('去看')`换会话`, worldOf(I.lift, 0, 1.2, 0), 1.6);
+  hot('bulletin', zh`仓库公告板`, zh`看看`, bulletin.pos, 1.9, bulletin.box);
   const deskPhone = W.mods.boss?.phone;
   if (deskPhone) hot('deskphone', zh`虚拟手机`, zh`查看`, deskPhone.position.clone().add(v3(0, 0.08, 0)), 1.3);
 
   const tone = () => { toneK = numByTime(0.14, 0.18, 0.24) * lerp(0.35, 1, lit); for (const m of papers) m.emissiveIntensity = toneK * m.userData.k; glyphMat.uniforms.uGain.value = numByTime(1, 0.95, 0.85) * lerp(0.45, 1, lit); };
   bus.on('env', () => { tone(); vend.dirty(); }); tone();
-  bus.on('ready', () => { stack.say(); goods.say(); vend.say(); });      // 悬浮字模块比这里晚加载，开门后补说一次
-  bus.on('privacy', v => { hide = !!v; goods.repaint(); board.repaint(); flow.repaint(); });
+  bus.on('ready', () => { stack.say(); goods.say(); vend.say(); bulletin.say(); sayStations(); });      // 悬浮字模块比这里晚加载，开门后补说一次
+  bus.on('errand:state', st => { const next = st?.wish?.station ?? null; if (next !== errandWishStation) { errandWishStation = next; sayStations(); } });
+  bus.on('privacy', v => { hide = !!v; goods.repaint(); board.repaint(); flow.repaint(); bulletin.repaint(); });
 
   return {
     stack: stack.set, stackTop: stack.top, deliver: goods.set, pickGoods: goods.pick, picked: o => goods.picked(o), topOf: goods.topOf, markOf: goods.markOf,
@@ -221,7 +263,7 @@ function itemGeo(kind) {
   const face = (x, y, z, rx = 0, bend = 0) => {
     const g = new THREE.PlaneGeometry(fw, fh, 1, bend ? 8 : 1), p = g.attributes.position; if (bend) { for (let i = 0; i < p.count; i++) { const t = p.getY(i) / fh + 0.5; p.setZ(i, -bend * t * t); } g.computeVertexNormals(); }
     for (let i = 0, uv = g.attributes.uv; i < uv.count; i++) uv.setXY(i, uv.getX(i) * fw * PPM / CW, 1 - (1 - uv.getY(i)) * fh * PPM / CH);
-    if (rx) g.rotateX(rx); g.translate(x, y, z); faces.push(g.toNonIndexed());
+    if (rx) g.rotateX(rx); g.translate(x, y, z); const ni = g.toNonIndexed(); g.dispose(); faces.push(ni);
   };
   const lean = (rx, y, z, fn) => k.at(0, y, z, 0, fn, { rx }), up = (a, l) => [l * Math.cos(a), l * Math.sin(a)];
   if (kind === 'page') {                                        // 网页：立在木座上的一块小屏
@@ -249,8 +291,9 @@ function itemGeo(kind) {
   }
   k.at(0, 0.004, 0.112, 0, () => k.box(TAG[0] + 0.006, TAG[1] + 0.006, 0.004, SLATE, 0, 0.022, 0, S({ r: 0.0018 })), { rx: -0.62 });
   const t = new THREE.PlaneGeometry(...TAG); for (let i = 0, uv = t.attributes.uv; i < 4; i++) uv.setXY(i, 0.01 + uv.getX(i) * 0.98, uv.getY(i) * CW * TAG[1] / TAG[0] / CH);
-  t.translate(0, 0.022, 0.0024); t.rotateX(-0.62); t.translate(0, 0.004, 0.112); faces.push(t.toNonIndexed());
-  return itemGeos[kind] = { body: one(k), face: mergeGeometries(faces), top, right };
+  t.translate(0, 0.022, 0.0024); t.rotateX(-0.62); t.translate(0, 0.004, 0.112); const ti = t.toNonIndexed(); t.dispose(); faces.push(ti);
+  const faceGeo = mergeGeometries(faces); for (const f of faces) f.dispose();
+  return itemGeos[kind] = { body: one(k), face: faceGeo, top, right };
 }
 const EXT = { js: 'orange', ts: 'sky', css: 'sky', html: 'orange', md: 'navy', json: 'navy', py: 'sky' };
 function paintItem(g, w, h, f) {
@@ -291,7 +334,8 @@ function makeGoods({ root }) {
   const g = group(root, b.x, q.y, b.z, a0, 'goods');                            // 原点在环心：+z 朝外，+x 是你看过去的右手边
   const at = (x, y, r = R0, o = v3()) => o.set(b.x + Math.sin(a0 + x / R0) * r, y, b.z + Math.cos(a0 + x / R0) * r), onArc = (o, x, y, r = R0) => { o.position.set(Math.sin(x / R0) * r, y, Math.cos(x / R0) * r); o.rotation.y = x / R0; };
   const glow = fn => { const k = new Kit(null); fn(k, { m: 'glow', power: 1 }); return one(k); };
-  const dots = new THREE.InstancedMesh(glow((k, o) => { k.cyl(0.0095, 0.0095, 0.006, PAL.pink, 0, 0, 0, { ...o, rx: PI / 2 }); k.ring(0.0162, 0.0021, PAL.pink, 0, 0, 0, { ...o, k: 5, n: 24 }); }), surf('glow'), SLOT); dots.frustumCulled = false; g.add(dots);
+  const dots = new THREE.InstancedMesh(glow((k, o) => { k.cyl(0.0095, 0.0095, 0.006, PAL.pink, 0, 0, 0, { ...o, rx: PI / 2 }); k.ring(0.0162, 0.0021, PAL.pink, 0, 0, 0, { ...o, k: 5, n: 24 }); }), surf('glow'), SLOT); dots.frustumCulled = false; for (let i = 0; i < SLOT; i++) dots.setMatrixAt(i, _m.makeScale(0, 0, 0)); dots.instanceMatrix.needsUpdate = true; g.add(dots);
+  const dotWas = Array(SLOT).fill(false), dotPos = Array.from({ length: SLOT }, () => [0, 0, 0, 0, 0]);
   const mark = add(g, glow((k, o) => k.box(0.19, 0.005, 0.011, PAL.orange, 0, 0.0025, 0, { ...o, r: 0.002 })), surf('glow'), 0, 0, 0, { cast: false }); mark.visible = false;      // 看到哪件，哪件跟前亮一道橙线
   const pool = [], live = [], leaving = []; let more = 0, count = 0, news = 0, early = false, sel = -1, loud = false, crateX = 0, crateS = 1, crateUp = 0;
   const take = () => { const it = pool.pop(); if (it) return it; const r = group(g), sheet = canvasTex(CW, CH, paintItem), body = add(r, quad, surf('satin')), face = add(r, quad, paper(sheet.tex, 1.6), 0, 0, 0, { cast: false }); return { root: r, sheet, body, face }; };
@@ -334,10 +378,20 @@ function makeGoods({ root }) {
         onArc(it.root, it.x, 0.12 * (1 - fall * fall) + 0.028 * it.up + (it.hop > 0 ? 0.05 * Math.sin(it.hop / 0.3 * PI) : 0)); it.root.scale.set(s * (1 + hit * 0.5), s * (1 - hit), s * (1 + hit * 0.5)); it.face.material.emissiveIntensity = toneK * (1.6 + 0.35 * it.up);
         if (!it.down && a > 0.17) { it.down = true; if (loud) bus.emit('goods:land', at(it.x, q.y)); }
       });
+      let dotsDirty = false;
       for (let i = 0; i < SLOT; i++) {                                            // 粉色圆点：新输出内容，还没看
-        const it = live[i], s = it && it.f.fresh !== false && it.root.visible ? it.root.scale.x : 0; if (!s) { dots.setMatrixAt(i, _m.makeScale(0, 0, 0)); continue; }
-        const o = it.root, r = o.rotation.y, x = it.G.right * s, z = (it.f.kind === 'folder' ? 0.058 : 0.02) * s; _q.setFromEuler(_e.set(0, r, 0)); dots.setMatrixAt(i, _m.compose(_v.set(o.position.x + x * Math.cos(r) + z * Math.sin(r), o.position.y + (it.G.top - 0.005) * s, o.position.z - x * Math.sin(r) + z * Math.cos(r)), _q, _s.setScalar(s)));
-      } dots.instanceMatrix.needsUpdate = true;
+        const it = live[i], s = it && it.f.fresh !== false && it.root.visible ? it.root.scale.x : 0;
+        if (!s) { if (dotWas[i]) { dots.setMatrixAt(i, _m.makeScale(0, 0, 0)); dotWas[i] = false; dotsDirty = true; } continue; }
+        const o = it.root, r = o.rotation.y, x = it.G.right * s, z = (it.f.kind === 'folder' ? 0.058 : 0.02) * s;
+        const px = o.position.x + x * Math.cos(r) + z * Math.sin(r), py = o.position.y + (it.G.top - 0.005) * s, pz = o.position.z - x * Math.sin(r) + z * Math.cos(r);
+        const prev = dotPos[i];
+        if (!dotWas[i] || Math.abs(prev[0] - px) > 1e-5 || Math.abs(prev[1] - py) > 1e-5 || Math.abs(prev[2] - pz) > 1e-5 || Math.abs(prev[3] - s) > 1e-5 || Math.abs(prev[4] - r) > 1e-5) {
+          dotWas[i] = true; prev[0] = px; prev[1] = py; prev[2] = pz; prev[3] = s; prev[4] = r;
+          _q.setFromEuler(_e.set(0, r, 0)); dots.setMatrixAt(i, _m.compose(_v.set(px, py, pz), _q, _s.setScalar(s)));
+          dotsDirty = true;
+        }
+      }
+      if (dotsDirty) dots.instanceMatrix.needsUpdate = true;
       for (let i = leaving.length - 1; i >= 0; i--) { const it = leaving[i]; it.away += dt / 0.38; const k = ease.in(clamp(it.away)); it.root.position.y = k * 0.32; it.root.scale.setScalar(it.sc * (1 - k)); it.root.rotation.y = it.x / R0 + k * 0.8; if (it.away >= 1) { it.root.visible = false; pool.push(it); leaving.splice(i, 1); } }
       const on = more > 0 && (live[live.length - 1]?.age ?? 1) > 0.16, boxed = on && sel >= live.length, cs = damp(crate.visible ? crate.scale.x : 0.01, on ? crateS : 0, on ? 14 : 18, dt); crate.visible = on || cs > 0.03; crate.scale.setScalar(Math.max(cs, 0.01)); crateUp = damp(crateUp, boxed ? 1 : 0, 12, dt); onArc(crate, crateX, 0.028 * crateUp);
       const it = live[sel]; mark.visible = boxed || !!it?.root.visible; if (mark.visible) { const s = boxed ? crateS : it.sc; onArc(mark, boxed ? crateX : it.x, 0.0006, R0 + 0.143 * s); mark.scale.x = s; }
@@ -418,7 +472,9 @@ function makeVend(V, { K, root, print, printMat }) {
 
   // 玻璃：两道很淡的斜反光；取物口是一片推开的活门
   const shine = canvasTex(256, 256, (c, w, h) => { c.clearRect(0, 0, w, h); c.fillStyle = 'rgba(214,232,250,.05)'; c.fillRect(0, 0, w, h); c.fillStyle = 'rgba(255,255,255,.13)'; c.beginPath(); c.moveTo(20, h); c.lineTo(110, 0); c.lineTo(160, 0); c.lineTo(70, h); c.fill(); c.fillStyle = 'rgba(255,255,255,.08)'; c.beginPath(); c.moveTo(92, h); c.lineTo(182, 0); c.lineTo(196, 0); c.lineTo(106, h); c.fill(); });
-  const panes = [WIN, PORT].map(([x, y, w, h], i) => new THREE.PlaneGeometry(w, h).translate(x + w / 2, y + h / 2, i ? 0.346 : 0.35)); add(g, mergeGeometries(panes), new THREE.MeshBasicMaterial({ map: shine.tex, transparent: true, depthWrite: false }), 0, 0, 0, { cast: false, receive: false }).renderOrder = 3;
+  const panes = [WIN, PORT].map(([x, y, w, h], i) => new THREE.PlaneGeometry(w, h).translate(x + w / 2, y + h / 2, i ? 0.346 : 0.35));
+  const panesGeo = mergeGeometries(panes); for (const p of panes) p.dispose();
+  add(g, panesGeo, new THREE.MeshBasicMaterial({ map: shine.tex, transparent: true, depthWrite: false }), 0, 0, 0, { cast: false, receive: false }).renderOrder = 3;
   const portGlow = new THREE.MeshBasicMaterial({ color: color('mint') }); add(g, new THREE.BoxGeometry(0.5, 0.01, 0.012), portGlow, 0, PORT[1] + PORT[3] - 0.01, 0.33, { cast: false, receive: false });
 
   const DW = 960, DH = 232, disp = canvasTex(DW, DH, (c, w, h, a = '', b = '', on = false) => {
@@ -446,6 +502,7 @@ function makeVend(V, { K, root, print, printMat }) {
     _e.set(PI * 0.4 - 2.2 * (1 - ease.out(roll)), 0, PI / 2 * ease.out(clamp((t - 0.4) / 0.2)));          // 躺下来滚半圈
     return _v.set(lerp(cx, px, ease.out(clamp((t - 0.2) / 0.5))), y + (t > 0.58 ? Math.abs(Math.sin((t - 0.58) * 11)) * 0.035 * Math.max(0, 1 - (t - 0.58) / 0.42) : 0), lerp(0.296, 0.252, clamp((t - 0.55) / 0.2)));
   }
+  const rowBusy = [false, false, false];
   return {
     say, jobs: () => list, dirty() { dirty = true; },
     power() { tellGlow(); say(); dirty = true; },
@@ -463,11 +520,21 @@ function makeVend(V, { K, root, print, printMat }) {
     },
     canPos(id, out = v3()) { const q = slotOf(id); if (!q) return null; pose(q); return worldOf(V, _v.x * S[0], fy + _v.y * S[1], _v.z * S[2], out); },
     update(dt, t) {
-      let busy = dirty; if (runs && linked && Math.floor(t) !== sec) { sec = Math.floor(t); screen(t); }          // 计时一秒重画一次
-      for (const q of slots) { if (q.drop >= 0 && q.drop < 1.2) { q.drop += dt; busy = true; } if (q.size < 1 && q.port !== -2) { q.size = Math.min(1, q.size + dt * 3); busy = true; } if (q.state === 'run' && linked && !W.reduce) { q.spin += dt * 0.9; busy = true; } }
+      let busy = dirty; rowBusy[0] = rowBusy[1] = rowBusy[2] = dirty;
+      if (runs && linked && Math.floor(t) !== sec) { sec = Math.floor(t); screen(t); }          // 计时一秒重画一次
+      for (const q of slots) {
+        let qb = false;
+        if (q.drop >= 0 && q.drop < 1.2) { q.drop += dt; qb = true; }
+        if (q.size < 1 && q.port !== -2) { q.size = Math.min(1, q.size + dt * 3); qb = true; }
+        if (q.state === 'run' && linked && !W.reduce) { q.spin += dt * 0.9; qb = true; }
+        if (qb) { rowBusy[q.r] = true; busy = true; }
+      }
       const on = runs && linked ? 1 : 0, was = headK; headK = damp(headK, on, 5, dt); if (Math.abs(was - headK) > 1e-4) busy = true;
       if (!busy) return;
-      for (const q of slots) { pose(q); cans[q.r].setMatrixAt(q.c, _m.compose(_v, _q.setFromEuler(_e), _s.setScalar(q.port === -2 ? 0 : q.size))); } for (const m of cans) m.instanceMatrix.needsUpdate = true;
+      if (rowBusy[0] || rowBusy[1] || rowBusy[2]) {
+        for (const q of slots) { if (!rowBusy[q.r]) continue; pose(q); cans[q.r].setMatrixAt(q.c, _m.compose(_v, _q.setFromEuler(_e), _s.setScalar(q.port === -2 ? 0 : q.size))); }
+        for (let r = 0; r < 3; r++) if (rowBusy[r]) cans[r].instanceMatrix.needsUpdate = true;
+      }
       if (dirty || Math.abs(headK - on) > 1e-3) {
         dirty = Math.abs(headK - on) > 1e-3; const dim = numByTime(0.86, 0.8, 0.72) * lerp(0.35, 1, lit) * lerp(1, 0.72, headK), hi = numByTime(1.12, 1.16, 1.14) * lit, off = numByTime(0.62, 0.42, 0.3);
         for (const q of slots) {
@@ -609,7 +676,7 @@ function makeLift(L0, { K, root, printMat }) {
   const L = W.layout, fy = L.floorY(L0.x + Math.sin(L0.ry) * 0.4, L0.z + Math.cos(L0.ry) * 0.4), g = place(L0, fy, 'lift'), { w, h } = L0, J = 0.105, TOP = 0.17, D = 0.13, iw = w - J * 2, ih = h - TOP;
   // 按钮面板放在哪一侧：看哪边离墙角和墙上别的东西远
   const room = s => { const p = worldOf(L0, s * (w / 2 + 0.2), 0, 0.3); let k = L.inside(p.x, p.z, 0.1) ? 2 : -2; for (const n of ['sessions', 'door', 'crewDoor', 'vend', 'credit', 'big']) { const o = L.items[n]; if (o) k = Math.min(k, Math.hypot(p.x - o.x, p.z - o.z) - (o.w ?? 0.4) / 2); } for (const o of L.props) k = Math.min(k, Math.hypot(p.x - o.x, p.z - o.z) - o.w / 2); return k; };
-  const side = room(-1) >= room(1) - 0.05 ? -1 : 1, bx = side * (w / 2 + 0.13), steel = { m: 'steel', grain: 'y', r: 0.004 };
+  const side = room(-1) >= room(1) - 0.05 ? -1 : 1, bx = side * (w / 2 + 0.13), px = side * (w / 2 + 0.24), py = 1.73, steel = { m: 'steel', grain: 'y', r: 0.004 };
   K.at(L0.x, fy, L0.z, L0.ry, () => {                            // 不锈钢门套、门楣、地坎
     for (const s of [-1, 1]) { K.box(J, h, D, '#D3D7DD', s * (w - J) / 2, h / 2, D / 2, steel); K.box(0.012, ih, 0.05, '#AEB4BF', s * (iw / 2 - 0.004), ih / 2, 0.055, { ...steel, r: 0.001 }); }
     K.box(iw + 0.004, TOP, D, '#D3D7DD', 0, h - TOP / 2, D / 2, { m: 'steel', r: 0.004 }); K.box(iw * 0.52, 0.084, 0.006, INK, 0, h - TOP / 2, D + 0.001, { m: 'gloss', r: 0.002 });
@@ -617,6 +684,8 @@ function makeLift(L0, { K, root, printMat }) {
     K.box(0.12, 0.3, 0.012, '#D3D7DD', bx, 1.16, 0.006, { m: 'steel', r: 0.004 }); K.decal(printMat, uvOf(R.lift), 0.112, 0.28, bx, 1.16, 0.0126); for (const y of [1.215, 1.135]) { K.cyl(0.023, 0.023, 0.008, ALU, bx, y, 0.015, { m: 'metal', rx: PI / 2, n: 28 }); K.cyl(0.0175, 0.0175, 0.006, '#F6F7F9', bx, y, 0.018, { m: 'satin', rx: PI / 2, n: 24 }); }
     for (const [y, a] of [[1.215, 0], [1.135, PI]]) K.put(new THREE.CircleGeometry(0.008, 3).rotateZ(PI / 2), SLATE, bx, y, 0.0215, { rz: a });
     K.box(0.22, 0.09, 0.026, STEEL, bx, 0.9, 0.013, { m: 'satin', r: 0.006 }); K.box(0.178, 0.012, 0.004, INK, bx, 0.905, 0.0255, { r: 0 });                   // 收件口
+    K.box(0.44, 0.22, 0.014, '#D3D7DD', px, py, 0.007, { m: 'steel', r: 0.006 });
+    K.box(0.408, 0.194, 0.004, INK, px, py, 0.0145, { m: 'gloss', r: 0.003 });
   });
   // 轿厢：一块平面里按视线算出的假纵深，墙后面不用真挖洞
   const cab = new THREE.ShaderMaterial({ uniforms: { uBox: { value: v3(iw / 2 + 0.12, ih + 0.12, 1.4) }, uOn: { value: v3() }, a: { value: color('#F1EADF') }, b: { value: color(OAK2) }, c: { value: color(ALU) }, e: { value: color('#FFEFD6') }, uInv: { value: new THREE.Matrix4() } },
@@ -635,7 +704,7 @@ function makeLift(L0, { K, root, printMat }) {
   const doors = [-1, 1].map(s => { const q = group(g, 0, ih / 2 + 0.006, 0.062); add(q, s < 0 ? leaf.clone().rotateZ(PI) : leaf, surf('steel')); return { s, q }; });
   // 楼层显示：支持多楼层与不同 AI 供应商切换（电梯大堂标牌 + 实时楼层 LED）
   const FL = Math.max(2, Math.round(-L.groundY / 3.9) + 1);
-  let targetFloor = FL, badgeShort = 'AG', accentCol = PAL.apricot;
+  let targetFloor = FL, badgeShort = 'AG', accentCol = PAL.apricot, provLabel = 'Antigravity';
   const led = canvasTex(384, 72, (c, w1, h1, n = FL, k = 0, tag = badgeShort, col = accentCol) => {
     c.fillStyle = '#1D2440'; c.fillRect(0, 0, w1, h1); c.textBaseline = 'middle'; c.textAlign = 'center';
     font(c, 52, FONT.body, 700); c.fillStyle = PAL.apricot; c.fillText(String(n), w1 * 0.42, h1 / 2 + 3);
@@ -649,18 +718,55 @@ function makeLift(L0, { K, root, printMat }) {
     }
   });
   const ledM = W.airy(new THREE.MeshStandardMaterial({ map: led.tex, emissiveMap: led.tex, emissive: '#fff', emissiveIntensity: 0.9, roughness: 0.3 })); add(g, new THREE.PlaneGeometry(0.4, 0.075), ledM, 0, h - TOP / 2, D + 0.0046, { cast: false });
+  // 电梯旁墙面楼层/办公室铭牌：显示自定义办公室名称、楼层编号与智能体名称
+  const plaque = canvasTex(512, 256, (c, w1, h1, n = FL, tag = badgeShort, col = accentCol, pLabel = provLabel) => {
+    const fl = Math.max(1, Math.round(n || FL));
+    const customName = W.floorName?.(fl) || '';
+    const title = veil(customName || zh`${fl} 楼办公室`);
+    const agent = veil(W.agentName?.(fl) || pLabel || 'Agent');
+    c.fillStyle = '#FFFDF7'; c.fillRect(0, 0, w1, h1);
+    c.fillStyle = col || PAL.orange; c.fillRect(0, 0, 14, h1);
+    c.fillStyle = '#F2EBE0'; c.fillRect(14, 0, w1 - 14, 68);
+    c.textBaseline = 'middle';
+    c.fillStyle = INK; roundRect(c, 34, 15, 118, 38, 10); c.fill();
+    c.fillStyle = '#FFFDF7'; c.textAlign = 'center'; font(c, 24, FONT.body, 700);
+    c.fillText(`${fl}. OG`, 93, 35);
+    c.fillStyle = SLATE; c.textAlign = 'left'; font(c, 22, FONT.body, 700);
+    c.fillText(fit(c, `${tag ? `${tag} · ` : ''}${pLabel || ''}`, w1 - 188, 22, 15, FONT.body, 700), 166, 35);
+    c.fillStyle = INK; c.textAlign = 'left';
+    const drawnTitle = fit(c, title, w1 - 68, 48, 24, FONT.head, 400);
+    c.fillText(drawnTitle, 36, 134);
+    c.fillStyle = col || PAL.orange; c.beginPath(); c.arc(44, 210, 7, 0, PI * 2); c.fill();
+    c.fillStyle = SLATE; font(c, 22, FONT.body, 600);
+    c.fillText(fit(c, agent, w1 - 86, 22, 15, FONT.body, 600), 62, 211);
+  });
+  add(g, new THREE.PlaneGeometry(0.396, 0.184), paper(plaque.tex, 0.45), px, py, 0.0172, { cast: false });
+  const paintPlaque = () => plaque.paint(targetFloor, badgeShort, accentCol, provLabel);
+  bus.on('floor:name', paintPlaque);
+  bus.on('agent:name', paintPlaque);
+  bus.on('privacy', paintPlaque);
+  bus.on('floor:change', o => {
+    if (Number.isFinite(o?.floor)) targetFloor = Math.max(1, Math.round(o.floor));
+    if (o?.providerLabel) provLabel = o.providerLabel;
+    if (o?.accent) accentCol = o.accent;
+    paintPlaque();
+  });
+  document.fonts?.ready?.then(paintPlaque);
   const ringM = new THREE.MeshBasicMaterial(); add(g, new THREE.TorusGeometry(0.0195, 0.0016, 6, 32), ringM, bx, 1.215, 0.0205, { cast: false, receive: false });       // 上行键外面那一圈光
   contact(g, w, 0.1, { z: 0.09, soft: 0.1, a: 0.26 });
 
-  let open = 0, glow = 0, shown = -1, floor = FL, run = -1, rideFrom = FL, rideTo = FL, rideDur = 0.8;
+  let open = 0, glow = 0, shown = -1, floor = FL, lastDir = 0, run = -1, rideFrom = FL, rideTo = FL, rideDur = 0.8;
   return {
     set(o = 0, gl = o) { if (gl > 0.05 && glow <= 0.05 && !W.reduce) { rideFrom = Math.max(1, targetFloor - 2); rideTo = targetFloor; rideDur = 0.8; run = 0; } open = clamp(o); glow = clamp(gl); },
     setFloor(n, meta = {}) {
       targetFloor = Math.max(1, Math.round(n || FL));
       floor = targetFloor;
+      lastDir = 0;
       if (meta.providerShort) badgeShort = meta.providerShort;
       if (meta.accent) accentCol = meta.accent;
+      if (meta.providerLabel) provLabel = meta.providerLabel;
       led.paint(targetFloor, 0, badgeShort, accentCol);
+      paintPlaque();
     },
     travel(fromFloor, toFloor, meta = {}) {
       rideFrom = Math.max(1, Math.round(fromFloor || floor));
@@ -668,26 +774,160 @@ function makeLift(L0, { K, root, printMat }) {
       targetFloor = rideTo;
       if (meta.providerShort) badgeShort = meta.providerShort;
       if (meta.accent) accentCol = meta.accent;
+      if (meta.providerLabel) provLabel = meta.providerLabel;
+      paintPlaque();
       open = 0.95; glow = 1; run = 0; rideDur = 0.72;
-      if (W.reduce) { floor = targetFloor; run = -1; led.paint(targetFloor, 0, badgeShort, accentCol); }
+      if (W.reduce) { floor = targetFloor; lastDir = 0; run = -1; led.paint(targetFloor, 0, badgeShort, accentCol); }
     },
     update(dt) {
       if (open !== shown) { shown = open; const k = Math.max(1 - open, 0.03); for (const o of doors) { o.q.scale.x = k; o.q.position.x = o.s * iw / 2 * (1 - k); } back.visible = open > 0.002; }    // 门扇套叠收进门框
       if (run >= 0) {
         run += dt;
         const p = clamp(run / rideDur);
-        const dir = rideTo === rideFrom ? 0 : rideTo > rideFrom ? 1 : -1;
+        const dir = p < 1 ? (rideTo === rideFrom ? 0 : rideTo > rideFrom ? 1 : -1) : 0;
         const n = Math.round(lerp(rideFrom, rideTo, p));
-        if (n !== floor || p < 1) {
+        if (n !== floor || dir !== lastDir) {
           floor = n;
-          led.paint(n, p < 1 ? dir : 0, badgeShort, accentCol);
+          lastDir = dir;
+          led.paint(n, dir, badgeShort, accentCol);
         }
         if (run >= rideDur + 0.35) {
-          run = -1; floor = targetFloor; led.paint(targetFloor, 0, badgeShort, accentCol); open = 0; glow = 0;
+          run = -1;
+          if (floor !== targetFloor || lastDir !== 0) {
+            floor = targetFloor;
+            lastDir = 0;
+            led.paint(targetFloor, 0, badgeShort, accentCol);
+          }
+          open = 0; glow = 0;
         }
       }
       if (back.visible) { cab.uniforms.uOn.value.set(1, numByTime(0.97, 0.9, 0.88), numByTime(0.93, 0.8, 0.74)).multiplyScalar(lerp(numByTime(0.5, 0.3, 0.2), 0.95, glow) * lerp(0.4, 1, lit)); }
       ledM.emissiveIntensity = numByTime(0.7, 0.8, 0.85) * lerp(0.2, 1, lit); ringM.color.set(glow > 0.05 ? accentCol : '#B9BFC9').multiplyScalar(glow > 0.05 ? lerp(0.7, 1.15, glow) : numByTime(0.8, 0.5, 0.35));
     },
   };
+}
+
+// ==================== 电梯走廊共享公告板（同仓库跨办公室协作 Pinnwand） ====================
+function makeBulletin(L0, { K, root }) {
+  const L = W.layout, fy = L.floorY(L0.x + Math.sin(L0.ry) * 0.4, L0.z + Math.cos(L0.ry) * 0.4);
+  const { w } = L0;
+  const sideRoom = s => {
+    const p = worldOf(L0, s * (w / 2 + 0.2), 0, 0.3);
+    let k = L.inside(p.x, p.z, 0.1) ? 2 : -2;
+    for (const n of ['sessions', 'door', 'crewDoor', 'vend', 'credit', 'big']) {
+      const o = L.items[n];
+      if (o) k = Math.min(k, Math.hypot(p.x - o.x, p.z - o.z) - (o.w ?? 0.4) / 2);
+    }
+    for (const o of L.props) k = Math.min(k, Math.hypot(p.x - o.x, p.z - o.z) - o.w / 2);
+    return k;
+  };
+  const plaqueSide = sideRoom(-1) >= sideRoom(1) - 0.05 ? -1 : 1;
+
+  // 找电梯同面墙上最空旷不遮挡的一段放置软木公告板
+  const distSeg = (px, pz, [ax, az], [bx, bz]) => {
+    const dx = bx - ax, dz = bz - az, l2 = dx * dx + dz * dz;
+    if (!l2) return Math.hypot(px - ax, pz - az);
+    const t = clamp(((px - ax) * dx + (pz - az) * dz) / l2);
+    return Math.hypot(px - (ax + t * dx), pz - (az + t * dz));
+  };
+  const solidWalls = L.walls.filter(wl => wl.kind !== 'glass' && distSeg(L0.x, L0.z, wl.a, wl.b) < 0.2);
+  let bestLx = plaqueSide * 1.48, bestScore = -1e9;
+  for (let lx = -3.4; lx <= 3.41; lx += 0.12) {
+    if (Math.abs(lx) < w / 2 + 0.36) continue;
+    if (Math.sign(lx) === plaqueSide && Math.abs(lx) < w / 2 + 0.8) continue;
+    const pWall = worldOf(L0, lx, 0, 0.02);
+    const pFront = worldOf(L0, lx, 0, 0.35);
+    if (!L.inside(pFront.x, pFront.z, 0.15)) continue;
+    if (solidWalls.length && Math.min(...solidWalls.map(wl => distSeg(pWall.x, pWall.z, wl.a, wl.b))) > 0.12) continue;
+    let clear = 1.5;
+    for (const n of ['sessions', 'door', 'crewDoor', 'vend', 'credit']) {
+      const o = L.items[n];
+      if (!o) continue;
+      clear = Math.min(clear, Math.hypot(pWall.x - o.x, pWall.z - o.z) - (o.w ?? 0.5) / 2 - 0.32);
+    }
+    for (const o of L.props) {
+      if (['bins', 'ext', 'bench', 'rug', 'planter', 'plant', 'coat'].includes(o.k)) continue;
+      clear = Math.min(clear, Math.hypot(pWall.x - o.x, pWall.z - o.z) - (o.w ?? 0.6) / 2 - 0.3);
+    }
+    for (const o of [L.items.vend, ...L.props.filter(p => ['booth', 'pantry', 'lockers', 'printer', 'meet'].includes(p.k))]) {
+      if (!o) continue;
+      for (const zOff of [0.35, 0.9, 1.45]) {
+        const pTest = worldOf(L0, lx, 0, zOff);
+        if (Math.hypot(pTest.x - o.x, pTest.z - o.z) < (o.w ?? 0.7) / 2 + 0.42) clear -= 1.0;
+      }
+    }
+    const score = clear - Math.abs(lx) * 0.04;
+    if (clear > -0.1 && score > bestScore) { bestScore = score; bestLx = lx; }
+  }
+
+  const BW = 0.56, BH = 0.38, BY = fy + 1.46;
+  const g = place({ x: worldOf(L0, bestLx, 0, 0).x, z: worldOf(L0, bestLx, 0, 0).z, ry: L0.ry }, BY, 'bulletin');
+  K.at(L0.x, fy, L0.z, L0.ry, () => {
+    K.box(BW + 0.036, BH + 0.036, 0.018, OAK2, bestLx, 1.46, 0.009, { m: 'satin', r: 0.004 });
+    K.box(BW, BH, 0.006, '#D9C2A3', bestLx, 1.46, 0.016, { m: 'satin', r: 0.002 });
+  });
+
+  let state = { repoName: 'Workspace', openCount: 0, posts: [] };
+  const tex = canvasTex(512, 348, (c, cw, ch) => {
+    c.fillStyle = '#DFC6A4'; c.fillRect(0, 0, cw, ch);
+    for (let i = 0; i < 120; i++) {
+      c.fillStyle = i % 2 ? 'rgba(130,90,45,.08)' : 'rgba(255,248,236,.12)';
+      c.fillRect((i * 73) % cw, (i * 41) % ch, 4, 3);
+    }
+    c.fillStyle = INK; c.fillRect(0, 0, cw, 54);
+    c.textBaseline = 'middle'; c.textAlign = 'left';
+    c.fillStyle = '#FFFDF7'; font(c, 21, FONT.body, 700);
+    const headerTitle = state.projectName || state.repoName || 'Repo';
+    const repoCountTag = state.projectRepos?.length > 1 ? ` (${state.projectRepos.length} Repos)` : '';
+    c.fillText(fit(c, `${zh`仓库公告板`} · ${veil(headerTitle)}${repoCountTag}`, cw - 130, 21, 14, FONT.body, 700), 18, 28);
+    c.fillStyle = state.openCount > 0 ? PAL.orange : '#59657C';
+    roundRect(c, cw - 96, 12, 80, 30, 9); c.fill();
+    c.fillStyle = state.openCount > 0 ? INK : '#FFFDF7';
+    c.textAlign = 'center'; font(c, 18, FONT.body, 700);
+    c.fillText(String(state.openCount), cw - 56, 28);
+
+    const openTop = (state.posts || []).filter(p => !p.parentId && p.status !== 'resolved').slice(-3).reverse();
+    if (!openTop.length) {
+      c.fillStyle = '#6A533B'; c.textAlign = 'center'; font(c, 20, FONT.body, 600);
+      c.fillText(zh`暂无共享通知`, cw / 2, ch / 2 + 18);
+      return;
+    }
+    const noteCols = ['#FFF6C5', '#DDF7EC', '#E7EEFF'];
+    openTop.forEach((p, idx) => {
+      const y = 68 + idx * 90;
+      c.fillStyle = 'rgba(30,42,90,.12)'; roundRect(c, 18, y + 3, cw - 36, 78, 8); c.fill();
+      c.fillStyle = noteCols[idx % noteCols.length]; roundRect(c, 16, y, cw - 36, 78, 8); c.fill();
+      c.fillStyle = p.author?.accent || PAL.orange; c.beginPath(); c.arc(32, y + 20, 6, 0, PI * 2); c.fill();
+      const fl = p.author?.floor ?? 2;
+      const srcTag = state.projectRepos?.length > 1 && p.sourceRepoName ? ` [${p.sourceRepoName}]` : '';
+      const head = veil(`${fl}. OG${srcTag}${p.targetFloor ? ` → ${p.targetFloor}. OG` : ''}${p.title ? ` · ${p.title}` : ''}`);
+      c.fillStyle = INK; c.textAlign = 'left'; font(c, 17, FONT.body, 700);
+      c.fillText(fit(c, head, cw - 72, 17, 13, FONT.body, 700), 46, y + 21);
+      c.fillStyle = SLATE; font(c, 15, FONT.body, 500);
+      c.fillText(fit(c, veil(p.body || ''), cw - 56, 15, 12, FONT.body, 500), 28, y + 51);
+    });
+  });
+
+  add(g, new THREE.PlaneGeometry(BW - 0.02, BH - 0.02), paper(tex.tex, 0.42), 0, 0, 0.021, { cast: false });
+  const pos = worldOf(L0, bestLx, BY, 0.05);
+  const box = [-1, 1].flatMap(sx => [-1, 1].flatMap(sy => [0, 0.04].map(sz => worldOf(L0, bestLx + sx * BW / 2, BY + sy * BH / 2, sz))));
+  const say = () => label('bulletin', {
+    text: zh`仓库公告板`,
+    sub: state.openCount > 0 ? zh`${state.openCount} 条未解决 · 按 E 打开` : zh`暂无共享通知`,
+    pos: [pos.x, BY + BH / 2 + 0.09, pos.z],
+    ry: L0.ry,
+    h: 0.08,
+    near: 3.4,
+    roomy: true,
+  });
+
+  const repaint = () => { tex.paint(); say(); };
+  bus.on('board:sync', next => {
+    if (!next) return;
+    state = next;
+    repaint();
+  });
+  document.fonts?.ready?.then(() => tex.paint());
+
+  return { pos, box, say, repaint };
 }

@@ -14,6 +14,9 @@ import { getProvider } from './providers/registry.mjs';
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const PTY_RUNNER = join(__dirname, 'pty-runner.py');
 const MAX_HISTORY_BYTES = 160 * 1024;
+const CLOSE_GRACE_MS = 1500;
+const MAX_EXITED_TERMINALS = 20;
+const EXITED_TTL_MS = 10 * 60 * 1000;
 
 function defaultShell() {
   if (process.env.SHELL && existsSync(process.env.SHELL)) return process.env.SHELL;
@@ -21,15 +24,19 @@ function defaultShell() {
   return '/bin/bash';
 }
 
-function defaultSpawn({ cwd, cols, rows, command }) {
+function defaultSpawn({ cwd, cols, rows, command, argv, env, officeEnv }) {
   const shell = defaultShell();
   const shellFlags = shell.endsWith('zsh') || shell.endsWith('bash') ? ['-il'] : [];
+  const runnerArgs = ['-u', PTY_RUNNER, '--cwd', cwd, '--cols', String(cols), '--rows', String(rows)];
+  if (argv) runnerArgs.push('--strict-cwd');
+  runnerArgs.push('--', ...(argv ?? [shell, ...shellFlags]));
+  const hasExtraEnv = (officeEnv && Object.keys(officeEnv).length > 0) || !!env;
   const proc = spawn(
     'python3',
-    ['-u', PTY_RUNNER, '--cwd', cwd, '--cols', String(cols), '--rows', String(rows), '--', shell, ...shellFlags],
-    { stdio: ['pipe', 'pipe', 'pipe'] },
+    runnerArgs,
+    { stdio: ['pipe', 'pipe', 'pipe'], ...(hasExtraEnv && { env: { ...process.env, ...officeEnv, ...env } }) },
   );
-  if (command && proc.stdin?.writable) {
+  if (!argv && command && proc.stdin?.writable) {
     setTimeout(() => {
       try {
         if (!proc.killed && proc.stdin.writable) {
@@ -47,9 +54,36 @@ function defaultSpawn({ cwd, cols, rows, command }) {
 export class TerminalManager {
   constructor(options = {}) {
     this.spawnPty = options.spawnPty ?? defaultSpawn;
+    this.closeGraceMs = options.closeGraceMs ?? CLOSE_GRACE_MS;
+    this.maxExited = options.maxExited ?? MAX_EXITED_TERMINALS;
+    this.exitedTtlMs = options.exitedTtlMs ?? EXITED_TTL_MS;
     this.terminals = new Map(); // id -> entry
     this.clients = new Set(); // SSE response streams
     this.seq = 0;
+  }
+
+  pruneExited(now = Date.now()) {
+    const exited = [];
+    for (const [id, entry] of this.terminals) {
+      if (entry.status !== 'exited') continue;
+      if (now - (entry.exitedAt || entry.createdAt) >= this.exitedTtlMs) {
+        entry.historyChunks = [];
+        entry.historyBytes = 0;
+        this.terminals.delete(id);
+      } else {
+        exited.push(entry);
+      }
+    }
+    if (exited.length > this.maxExited) {
+      exited.sort((a, b) => (a.exitedAt || a.createdAt) - (b.exitedAt || b.createdAt));
+      const excess = exited.length - this.maxExited;
+      for (let i = 0; i < excess; i++) {
+        const stale = exited[i];
+        stale.historyChunks = [];
+        stale.historyBytes = 0;
+        this.terminals.delete(stale.id);
+      }
+    }
   }
 
   sanitizeCwd(rawCwd) {
@@ -82,7 +116,13 @@ export class TerminalManager {
   }
 
   list() {
-    return [...this.terminals.values()].map((t) => this.summary(t));
+    return [...this.terminals.values()].filter((t) => t.status !== 'closing').map((t) => this.summary(t));
+  }
+
+  findManagedSessionTerminal(sessionId) {
+    const entry = [...this.terminals.values()].find((t) =>
+      t.managedSession && t.sessionId === sessionId && t.status !== 'exited');
+    return entry ? { ...this.summary(entry), resumeUncertain: !!entry.resumeUncertain } : null;
   }
 
   broadcastEvent(event, payload) {
@@ -107,8 +147,8 @@ export class TerminalManager {
     }
   }
 
-  create({ floor = 2, provider = '', sessionId = '', cwd = '', title = '', command = '', cols = 80, rows = 24 } = {}) {
-    const cleanCwd = this.sanitizeCwd(cwd);
+  create({ floor = 2, provider = '', sessionId = '', cwd = '', title = '', command = '', cols = 80, rows = 24, argv, env } = {}) {
+    const cleanCwd = argv ? cwd : this.sanitizeCwd(cwd);
     const prov = provider ? getProvider(provider) : null;
     const safeCols = Math.max(20, Math.min(400, Number(cols) || 80));
     const safeRows = Math.max(6, Math.min(150, Number(rows) || 24));
@@ -127,6 +167,7 @@ export class TerminalManager {
       sessionId: String(sessionId || ''),
       cwd: cleanCwd,
       command: String(command || ''),
+      managedSession: !!prov && !!argv && !!sessionId,
       cols: safeCols,
       rows: safeRows,
       status: 'running',
@@ -135,17 +176,50 @@ export class TerminalManager {
       historyChunks: [],
       historyBytes: 0,
       proc: null,
+      killTimer: null,
+      exitedAt: 0,
     };
 
+    const officeEnv = {
+      ...(entry.floor > 0 && { AGENT_OFFICE_FLOOR: String(entry.floor) }),
+      ...(entry.provider && { AGENT_OFFICE_PROVIDER: entry.provider }),
+      ...(entry.sessionId && { AGENT_OFFICE_SESSION: entry.sessionId }),
+      ...(cleanCwd && { AGENT_OFFICE_REPO: cleanCwd }),
+    };
     const proc = this.spawnPty({
       id,
       cwd: cleanCwd,
       cols: safeCols,
       rows: safeRows,
       command: entry.command,
+      ...(argv && { argv }),
+      ...(env && { env }),
+      ...(Object.keys(officeEnv).length > 0 && { officeEnv }),
     });
     entry.proc = proc;
     this.terminals.set(id, entry);
+
+    const finish = (code) => {
+      if (entry.status === 'exited') return;
+      if (entry.killTimer) {
+        clearTimeout(entry.killTimer);
+        entry.killTimer = null;
+      }
+      const wasClosing = entry.status === 'closing';
+      entry.status = 'exited';
+      entry.exitedAt = Date.now();
+      entry.exitCode = Number.isInteger(code) ? code : 1;
+      entry.proc = null;
+      if (wasClosing) {
+        entry.historyChunks = [];
+        entry.historyBytes = 0;
+        this.terminals.delete(id);
+      } else {
+        this.pruneExited(entry.exitedAt);
+      }
+      this.broadcastEvent('exit', { id, code: entry.exitCode });
+      this.broadcastEvent('list', { terminals: this.list() });
+    };
 
     let lineBuf = '';
     proc.stdout?.on('data', (chunk) => {
@@ -161,10 +235,7 @@ export class TerminalManager {
             this.appendHistory(entry, msg.b64);
             this.broadcastEvent('data', { id, b64: msg.b64 });
           } else if (msg.t === 'exit') {
-            entry.status = 'exited';
-            entry.exitCode = Number.isInteger(msg.code) ? msg.code : 0;
-            this.broadcastEvent('exit', { id, code: entry.exitCode });
-            this.broadcastEvent('list', { terminals: this.list() });
+            finish(msg.code);
           }
         } catch {
           // Ignore malformed framing lines
@@ -172,13 +243,10 @@ export class TerminalManager {
       }
     });
 
-    proc.on('exit', (code) => {
-      if (entry.status !== 'exited') {
-        entry.status = 'exited';
-        entry.exitCode = Number.isInteger(code) ? code : 0;
-        this.broadcastEvent('exit', { id, code: entry.exitCode });
-        this.broadcastEvent('list', { terminals: this.list() });
-      }
+    proc.on('exit', finish);
+    proc.on('error', () => finish(1));
+    proc.stdin?.on('error', () => {
+      // The input pipe can close between a write and the runner's exit event.
     });
 
     this.broadcastEvent('list', { terminals: this.list() });
@@ -222,9 +290,10 @@ export class TerminalManager {
     return out;
   }
 
-  retargetSessionId(oldId, newId) {
+  retargetSessionId(oldId, newId, ambiguousIds = []) {
     let changed = false;
     for (const entry of this.terminals.values()) {
+      if (entry.managedSession && ambiguousIds.includes(entry.sessionId)) entry.resumeUncertain = true;
       if (entry.sessionId === oldId) {
         entry.sessionId = newId;
         changed = true;
@@ -237,7 +306,9 @@ export class TerminalManager {
     if (!session?.id || !session?.floor) return null;
     const norm = (p) => String(p ?? '').replace(/\/+$/, '');
     const root = norm(session.root);
-    let match = [...this.terminals.values()].find((t) => t.sessionId === session.id);
+    const terminals = [...this.terminals.values()];
+    let match = terminals.find((t) => t.managedSession && t.sessionId === session.id && t.status === 'running')
+      ?? terminals.find((t) => t.sessionId === session.id && t.status === 'running');
     if (!match && root) {
       match = [...this.terminals.values()].find(
         (t) => t.status === 'running' && !t.sessionId && norm(t.cwd) === root && (!t.provider || t.provider === session.provider),
@@ -262,17 +333,51 @@ export class TerminalManager {
   close(id) {
     const entry = this.terminals.get(id);
     if (!entry) return false;
+    if (entry.status === 'closing') return true;
     if (entry.status === 'running' && entry.proc) {
+      if (entry.managedSession) entry.status = 'closing';
       try {
         if (entry.proc.stdin?.writable) {
-          entry.proc.stdin.write(JSON.stringify({ t: 'sig', sig: 'SIGTERM' }) + '\n');
+          entry.proc.stdin.write(JSON.stringify({ t: 'sig', sig: 'SIGHUP' }) + '\n');
+          entry.proc.stdin.end();
         }
-        entry.proc.kill('SIGTERM');
+        if (!entry.managedSession || !entry.proc.stdin?.writable) {
+          entry.proc.kill?.('SIGTERM');
+        }
       } catch {
         // Ignore
       }
+      const procRef = entry.proc;
+      entry.killTimer = setTimeout(() => {
+        entry.killTimer = null;
+        try {
+          if (procRef?.stdin?.writable) {
+            procRef.stdin.write(JSON.stringify({ t: 'sig', sig: 'SIGKILL' }) + '\n');
+            procRef.stdin.end();
+          }
+          procRef?.kill?.('SIGKILL');
+        } catch {
+          // Ignore
+        }
+        if (entry.status === 'closing') {
+          entry.status = 'exited';
+          entry.exitedAt = Date.now();
+          entry.exitCode = 1;
+          entry.proc = null;
+          entry.historyChunks = [];
+          entry.historyBytes = 0;
+          this.terminals.delete(id);
+          this.broadcastEvent('exit', { id, code: 1 });
+          this.broadcastEvent('list', { terminals: this.list() });
+        }
+      }, this.closeGraceMs);
+      entry.killTimer.unref?.();
     }
-    this.terminals.delete(id);
+    if (entry.status !== 'closing') {
+      entry.historyChunks = [];
+      entry.historyBytes = 0;
+      this.terminals.delete(id);
+    }
     this.broadcastEvent('list', { terminals: this.list() });
     return true;
   }
@@ -312,10 +417,12 @@ export class TerminalManager {
   closeAll() {
     for (const id of [...this.terminals.keys()]) {
       this.close(id);
+      this.terminals.delete(id);
     }
     for (const res of this.clients) {
       try {
         res.end();
+        res.destroy?.();
       } catch {
         // Ignore
       }

@@ -2,7 +2,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   buildEditResult,
   buildHistoryBundle,
@@ -12,13 +12,76 @@ import {
   normalizeArgsObject,
   normalizeToolArgs,
   parseTranscriptLines,
-  summarizeTranscriptMeta,
 } from '../../anti-office-plugin/lib/antigravity-mapper.mjs';
 import { cut, trim } from '../../anti-office-plugin/lib/redact.mjs';
-import { PROVIDERS } from './registry.mjs';
+import { buildSubagentReportEvent, buildSubagentSpawnEvents, tailJsonlFile } from './base.mjs';
+import { PROVIDERS, sessionUuid } from './registry.mjs';
 
 const GEMINI_PRODUCTS = ['antigravity', 'antigravity-ide', 'antigravity-cli'];
 const MAX_SESSIONS = 12;
+
+function inferProjectRoot(filePath) {
+  if (!filePath || typeof filePath !== 'string' || !filePath.startsWith('/')) return '';
+  if (filePath.includes('/.gemini/') || filePath.startsWith('/tmp/')) return '';
+  let cur = dirname(filePath);
+  for (let i = 0; i < 8; i++) {
+    if (existsSync(join(cur, '.git')) || existsSync(join(cur, 'package.json'))) return cur;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return '';
+}
+
+function resetAntigravityMeta(state) {
+  state.hasPromptTitle = false;
+  state.startedAt = 0;
+  state.lastMetaTs = 0;
+  state.title = '';
+  state.root = '';
+  state.model = '';
+  state.status = 'idle';
+  state.emittedModel = '';
+  state.activeSubagents?.clear();
+}
+
+function applyAntigravityMetaEntry(state, entry) {
+  const ts = Date.parse(entry?.created_at ?? '') || 0;
+  if (ts && !state.startedAt) state.startedAt = ts;
+  if (ts > (state.lastMetaTs ?? 0)) state.lastMetaTs = ts;
+
+  if (entry?.type === 'USER_INPUT') {
+    if (!state.hasPromptTitle) {
+      const cleaned = cleanUserInput(entry.content);
+      if (cleaned) {
+        state.hasPromptTitle = true;
+        state.title = cleaned.replace(/\s+/g, ' ').slice(0, 60);
+      }
+    }
+    if (!state.root) {
+      const m = /Active Workspaces:\s*\n-\s*(\/[^\n]+)/.exec(String(entry.content ?? ''));
+      if (m) state.root = m[1].trim();
+    }
+    return;
+  }
+
+  if (entry?.type === 'PLANNER_RESPONSE') {
+    if (entry.model) state.model = formatModelName(entry.model) || state.model;
+    if (!state.root && Array.isArray(entry.tool_calls)) {
+      for (const tc of entry.tool_calls) {
+        const args = normalizeArgsObject(tc?.args);
+        const candidate = args.Path ?? args.AbsolutePath ?? args.TargetFile ?? args.DirectoryPath ?? args.SearchDirectory ?? args.Cwd;
+        const inferred = inferProjectRoot(candidate);
+        if (inferred) {
+          state.root = inferred;
+          break;
+        }
+      }
+    }
+    if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) state.status = 'busy';
+    else if (entry.status === 'DONE') state.status = 'idle';
+  }
+}
 
 export class AntigravityProvider {
   constructor() {
@@ -36,7 +99,6 @@ export class AntigravityProvider {
     const found = [];
     for (const product of GEMINI_PRODUCTS) {
       const brainDir = join(geminiDir, product, 'brain');
-      if (!existsSync(brainDir)) continue;
       let entries;
       try {
         entries = readdirSync(brainDir, { withFileTypes: true });
@@ -46,24 +108,50 @@ export class AntigravityProvider {
       for (const ent of entries) {
         if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
         const transcriptPath = join(brainDir, ent.name, '.system_generated', 'logs', 'transcript.jsonl');
-        if (!existsSync(transcriptPath)) continue;
         try {
           const st = statSync(transcriptPath);
+          const rawId = sessionUuid(ent.name) ?? ent.name;
           found.push({
-            rawId: ent.name,
-            id: `ag_${ent.name}`,
+            rawId,
+            id: `ag_${rawId}`,
             product,
             transcriptPath,
             mtimeMs: st.mtimeMs,
             size: st.size,
           });
         } catch {
-          // Ignore unreadable
+          // Ignore unreadable or missing transcript
         }
       }
     }
     found.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return found.slice(0, MAX_SESSIONS);
+    const newest = new Map();
+    for (const item of found) {
+      if (!newest.has(item.id)) newest.set(item.id, item);
+    }
+    return [...newest.values()].slice(0, MAX_SESSIONS);
+  }
+
+  getResumeTarget(session) {
+    const id = sessionUuid(session.rawId);
+    if (!id || session.product !== 'antigravity-cli' || !session.transcriptPath) return null;
+    try {
+      const entries = parseTranscriptLines(readFileSync(session.transcriptPath, 'utf8'));
+      for (const entry of entries) {
+        if (typeof entry?.cwd === 'string' && isAbsolute(entry.cwd)) return { id, cwd: entry.cwd };
+        const workspaces = entry?.workspacePaths;
+        if (Array.isArray(workspaces) && workspaces.length === 1 && typeof workspaces[0] === 'string' && isAbsolute(workspaces[0])) {
+          return { id, cwd: workspaces[0] };
+        }
+      }
+      // The CLI's exact workspace mapping is preferable to a path inferred from tool arguments.
+      const productDir = resolve(session.transcriptPath, '../../../../..');
+      const cache = JSON.parse(readFileSync(join(productDir, 'cache', 'last_conversations.json'), 'utf8'));
+      const workspaces = Object.entries(cache).filter(([cwd, value]) => isAbsolute(cwd) && sessionUuid(value) === id);
+      return workspaces.length === 1 ? { id, cwd: workspaces[0][0] } : null;
+    } catch {
+      return null;
+    }
   }
 
   scan({ onSessionActive, onEvents, assignFloor }) {
@@ -90,46 +178,45 @@ export class AntigravityProvider {
           model: '',
           lastTimestamp: item.mtimeMs,
           status: 'idle',
-          processedIndex: -1,
+          byteOffset: 0,
+          ino: null,
           mtimeMs: 0,
           size: 0,
+          lastMetaTs: 0,
+          hasPromptTitle: false,
           emittedModel: '',
+          activeSubagents: new Map(),
         };
         this.sessions.set(item.id, state);
       }
 
-      if (state.mtimeMs === item.mtimeMs && state.size === item.size) continue;
+      if (state.transcriptPath === item.transcriptPath && state.mtimeMs === item.mtimeMs && state.size === item.size) continue;
+      if (state.transcriptPath !== item.transcriptPath) {
+        state.byteOffset = 0;
+        state.ino = null;
+        resetAntigravityMeta(state);
+      }
       state.mtimeMs = item.mtimeMs;
       state.size = item.size;
+      state.transcriptPath = item.transcriptPath;
+      state.product = item.product;
 
-      let raw;
-      try {
-        raw = readFileSync(item.transcriptPath, 'utf8');
-      } catch {
-        continue;
-      }
-      const entries = parseTranscriptLines(raw);
-      if (!entries.length) continue;
+      const { entries: newEntries, reset } = tailJsonlFile(item.transcriptPath, state);
+      if (reset) resetAntigravityMeta(state);
+      if (!newEntries.length) continue;
 
-      const meta = summarizeTranscriptMeta(entries, state.root);
-      state.title = meta.title;
-      if (meta.root) state.root = meta.root;
-      if (meta.model) state.model = meta.model;
-      state.lastTimestamp = meta.lastTimestamp || item.mtimeMs;
-      state.status = meta.status;
-      state.floor ??= assignFloor(item.id, 'antigravity', state.root);
+      for (const entry of newEntries) applyAntigravityMetaEntry(state, entry);
+      if (!state.hasPromptTitle) state.title = state.root ? basename(state.root) : 'Antigravity Session';
+      state.lastTimestamp = state.lastMetaTs || item.mtimeMs;
+      state.floor ??= assignFloor(item.id, 'antigravity', state.root, state.startedAt);
 
       if (isNew) {
-        state.processedIndex = entries.length - 1;
         onSessionActive(state);
         continue;
       }
 
       const hookAt = this.hookSeen.get(item.id) ?? 0;
       const hookLive = now - hookAt < 4000;
-      const newEntries = entries.slice(state.processedIndex + 1);
-      if (!newEntries.length) continue;
-      state.processedIndex = entries.length - 1;
 
       onSessionActive(state);
       const events = [];
@@ -143,6 +230,7 @@ export class AntigravityProvider {
   translateEntry(state, entry, events, hookLive) {
     const t = Date.parse(entry?.created_at ?? '') || Date.now();
     const stepIdx = entry?.step_index ?? 0;
+    state.activeSubagents ??= new Map();
 
     if (entry?.type === 'USER_INPUT') {
       if (hookLive) return;
@@ -198,19 +286,27 @@ export class AntigravityProvider {
           const patchRes = buildEditResult(name, rawArgs);
           events.push({ t: t + 1, e: 'tool.done', d: trim({ id, tool: mappedName, input: normArgs, result: patchRes }, 8000) });
           if (name === 'invoke_subagent' || name === 'swarm') {
-            const agentId = `sub_${id}`;
-            events.push({
-              t: t + 1,
-              e: 'agent.spawn',
-              d: trim({
-                toolUseId: id,
-                description: normArgs.description || normArgs.name || 'Subagent',
-                prompt: cut(normArgs.prompt || '', 300),
+            const count = name === 'swarm' && Array.isArray(rawArgs.tasks)
+              ? Math.min(6, rawArgs.tasks.length)
+              : name === 'swarm' && Number(rawArgs.n) > 1
+                ? Math.min(6, Math.round(Number(rawArgs.n)))
+                : 1;
+            for (let wi = 0; wi < count; wi++) {
+              const wid = count > 1 ? `${id}_${wi + 1}` : id;
+              const agentId = `sub_${wid}`;
+              const sliceLabel = Array.isArray(rawArgs.tasks) ? String(rawArgs.tasks[wi] ?? '') : count > 1 ? `#${wi + 1}` : '';
+              const baseName = normArgs.name || normArgs.description || 'Helper';
+              state.activeSubagents.set(agentId, true);
+              events.push(...buildSubagentSpawnEvents({
+                t: t + 1,
+                toolUseId: wid,
+                agentId,
+                name: sliceLabel ? `${baseName} (${sliceLabel})` : baseName,
+                description: sliceLabel || normArgs.description || 'Subagent',
+                prompt: normArgs.prompt || '',
                 type: rawArgs.TypeName || 'subagent',
-                name: normArgs.name || normArgs.description || 'Helper',
-              }),
-            });
-            events.push({ t: t + 2, e: 'agent.spawned', d: { toolUseId: id, agentId } });
+              }));
+            }
           }
         });
       }
@@ -231,6 +327,12 @@ export class AntigravityProvider {
       }
 
       if (typeof entry.content === 'string' && entry.content.trim() && calls.length === 0) {
+        if (!hookLive) {
+          for (const agentId of state.activeSubagents.keys()) {
+            events.push(buildSubagentReportEvent({ t, agentId, status: 'completed', text: entry.content.trim() }));
+          }
+          state.activeSubagents.clear();
+        }
         events.push({
           t,
           e: 'turn.complete',
@@ -261,6 +363,7 @@ export class AntigravityProvider {
           providerShort: this.provider.short,
           accent: this.provider.accent,
           floor: state.floor,
+          terminalResume: state.product === 'antigravity-cli',
         });
       }
       return bundle;

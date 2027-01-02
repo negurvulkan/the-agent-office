@@ -10,7 +10,21 @@ import { zh, EN, chars } from 'cw/lang.js';
 const CUT = Symbol('cut');
 const TOOLS = new Set(['read', 'image', 'search', 'page', 'code', 'run']);      // 别的工具一律按 other 演
 const GAP = 0.6;                                                                // 大屏两次换页至少隔这么久，免得一闪一闪
+const MAX_SESSIONS = 24;
+const EMPTY_ARR = [];
 const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const lruGet = (map, id, make) => {
+  if (map.has(id)) { const v = map.get(id); map.delete(id); map.set(id, v); return v; }
+  if (!make) return undefined;
+  const v = make(); map.set(id, v);
+  while (map.size > MAX_SESSIONS) { const oldest = map.keys().next().value; if (oldest === id) break; map.delete(oldest); }
+  return v;
+};
+const lruSet = (map, id, val) => {
+  if (map.has(id)) map.delete(id);
+  map.set(id, val);
+  while (map.size > MAX_SESSIONS) { const oldest = map.keys().next().value; if (oldest === id) break; map.delete(oldest); }
+};
 
 // 客户端没收下你说的那句，怎么跟你说。boxed：字放进它的输入框了；slash：斜杠开头的，它只认你本人打的
 const unsent = (boxed, slash) => [slash ? zh`斜杠开头的，要你在客户端里发` : boxed ? zh`这句要你在客户端里发` : zh`这句没送到`, boxed ? zh`字放进它的输入框了，过去按一下回车就行` : slash ? zh`没放进它的输入框，去那边自己打一遍` : zh`客户端没收，字还留着。先去客户端里说一句，这边多半就能说了`];
@@ -49,7 +63,7 @@ export async function init() {
   const running = kind => [...S.tools.values()].find(t => t.kind === kind);
 
   // 回看：只记真发生过的事，按 L 打开，样子照客户端的聊天记录。每个会话各记各的，换会话不串；past 是换回来时补摆的现场，早就记过了
-  let logs = {}, past = false, serial = 0; const log = () => (logs[S.session.id ?? ''] ??= Object.assign([], { base: serial })), relog = () => call('ui', 'logged', log());
+  let logs = new Map(), past = false, serial = 0; const log = () => lruGet(logs, S.session.id ?? '', () => Object.assign([], { base: serial })), relog = () => call('ui', 'logged', log());
   const note = (who, text, more) => { if (past) return null; const a = log(), r = { n: ++serial, at: W.now?.() ?? new Date(), who, text: String(text ?? ''), ...more }; a.push(r); if (a.length > 400) a.shift(); relog(); return r; };
   const cardOf = w => ({ kind: 'wrap', recap: w.recap, acts: w.actions }), asked = () => { const w = S.next; S.wraps = []; S.next = null; if (w) note('do', w.ask, { ...cardOf(w), left: !w.said && w.recap?.length > 0 }); }, spoke = () => { if (S.next) S.next.said = true; };      // 她最后问你的那句：你开口了才落进记录，摆在你那句上面。她收尾以后还没说上话（said）你就开口了，先展开着：小结只有那里有
   // S.wraps：你上回开口以后她收过的尾，一轮留最后一回。后台报信叫醒她的还是同一轮，别的会话来信、到点自己醒的才另算一轮；gap 是那封信前头的一行。最后一句在底下等你（S.next），前几轮没人答的（left），各摆在那封信的前面；后来又问过一样的，不摆。都照客户端
@@ -69,8 +83,8 @@ export async function init() {
 
   // 后台任务：后台命令、小助手、工作流记在同一张单子上，和客户端的"后台任务"一样。新来的在最上面，做完的也留着；每个会话各记各的，换会话不串
   // 一条：kind 是 cmd / agent / flow；at、over 是开始和结束；cmd 带 cmd、tail（输出），agent 带 what（任务）、text（正在看什么，做完了就是结果）、tok；工作流带 what（一句说明）、steps（分哪几步）；工作流里的小助手另带 flow（哪个工作流）、step（哪一步）
-  let chores = {}; const tasks = () => (chores[S.session.id ?? ''] ??= []), taskOf = id => tasks().find(x => x.id === id);
-  const post = (id, o) => { const l = tasks(), had = taskOf(id); if (had) return Object.assign(had, o); const x = { id, at: W.t, ...o }; l.unshift(x); if (l.length > 1200) { const [old] = l.splice(l.findLastIndex(t => t.state !== 'run'), 1); if (old.kind === 'flow') chores[S.session.id ?? ''] = l.filter(t => t.flow !== old.id); } return x; };      // 太多了就丢最早做完的；还在跑的不丢，不然工作流自己那张卡会先没了。丢掉一个工作流，里面的人一起丢
+  let chores = new Map(); const tasks = () => lruGet(chores, S.session.id ?? '', () => []), taskOf = id => tasks().find(x => x.id === id);
+  const post = (id, o) => { tasksDirty = true; const l = tasks(), had = taskOf(id); if (had) return Object.assign(had, o); const x = { id, at: W.t, ...o }; l.unshift(x); if (l.length > 1200) { const [old] = l.splice(l.findLastIndex(t => t.state !== 'run'), 1); if (old.kind === 'flow') chores.set(S.session.id ?? '', l.filter(t => t.flow !== old.id)); } return x; };      // 太多了就丢最早做完的；还在跑的不丢，不然工作流自己那张卡会先没了。丢掉一个工作流，里面的人一起丢
   // 工作流里的人收在它那张卡里。没听见它启动的（小模组半路换过新的），没有卡来收，就一个个单独列。刚派出来的几秒，卡和步骤可能还在路上：先只算进数目，省得冒出一组来、一眨眼又没了
   const soon = a => a.state === 'run' && W.t - a.at < 3;
   const tasksNow = () => { const l = tasks(), used = x => ({ ...x, sec: (x.over ?? W.t) - x.at }), cards = new Set(l.filter(x => x.kind === 'flow').map(x => x.id)); return l.filter(x => !x.flow || (!cards.has(x.flow) && !soon(x))).map(x => (x.steps ? { ...used(x), ...stepsOf(x, l, used) } : used(x))); };
@@ -95,7 +109,17 @@ export async function init() {
   // 还在跑的活，晚开始的排在后面。等小助手不算：她自己没有动作要演，人在工位那边忙
   const live = () => [...S.tools.values()].filter(t => t.kind !== 'agent' && !t.off && !t.quiet), over = b => b.items.every(i => i.over);
   // 派活：她招一下手，名单当场上大屏（手上正有别的活在跑，大屏就不让）。有人做完了，她转过去点个头；忙着就不转，等他把纸递到跟前再接
-  const roll = () => [...S.agents.values()].map(a => a.id + a.state).join(), roster = () => { rolled = roll(); big('agents', { list: [...S.agents.values()] }); };
+  let agentsRoll = '', agentsDirty = true, tasksDirty = true;
+  const roll = () => {
+    if (agentsDirty) {
+      const parts = [];
+      for (const a of S.agents.values()) parts.push(a.id + a.state);
+      agentsRoll = parts.join();
+      agentsDirty = false;
+    }
+    return agentsRoll;
+  };
+  const roster = () => { rolled = roll(); big('agents', { list: [...S.agents.values()] }); };
   const called = () => { settle(); if (!cur && !come.length && !held() && call('screens', 'kind') !== 'agents') roster(); const n = ges?.name === 'call' ? ges.n + 1 : 1; gesture('call', { count: n }, 2, zh`分派任务中`); if (ges) ges.n = n; };
   const reported = () => { if (come.length || (cur && !(cur.tool && over(cur) && (cur.kind !== 'code' || cur.shown)))) return; gesture('receive', { ok: ![...S.agents.values()].some(a => a.state === 'fail' && W.t - a.over < 1) }, 2.1, zh`接收结果中`); };      // 代码还在往外写，也算忙着
   // 正做着的那条，没人在动的时候写成 held：还是那条，只是停着。她停下了、在等你、在压缩，都算。实时的，停没停由 translate 照客户端的规矩说；示范里看她忙不忙
@@ -134,7 +158,7 @@ export async function init() {
       cutAll(); if (!serving && shown !== S.files) setOut(); if (S.todoStill === undefined && !e.same) S.todos = [];      // 上一轮没演完的不演了，输出内容先摆好
       hush(); W.power = S.link ? 1 : 0.35; if (e.same) { const l = log(), i = l.findLastIndex(r => /^(files|you)$/.test(r.who) || /^(mail|tick)$/.test(r.kind)); if (l[i]?.who === 'files') l.splice(i, 1); }      // 还是上一轮：改过的单子等她这回说完，一起再列。隔着来信的是更早一轮的，不动
       Object.assign(S, { model: 'request', since: W.t, turnAt: W.t, stop: null, half: false, done: null, ask: null, permit: null, plan: null }); S.tools.clear();
-      for (const [id, a] of S.agents) if (a.state !== 'run') { call('clawd', 'dismiss', id); S.agents.delete(id); }     // 上一轮做完的，等玩家再开口才走
+      for (const [id, a] of S.agents) if (a.state !== 'run') { call('clawd', 'dismiss', id); S.agents.delete(id); agentsDirty = true; }     // 上一轮做完的，等玩家再开口才走
       const here = !!sent && String(e.text ?? '').includes(sent.text) && W.t - sent.at < 30; if (here) sent = null;
       call('label', 'clearBig'); noAsk(); if (e.text != null) asked(); else if (S.wraps.length && !e.same) S.wraps[S.wraps.length - 1].gap ??= log()[log().length - 1]; if (e.text) { note('you', e.text);      // text 是空的一句：你只发了图
         big('note', heading(e.text)); }
@@ -159,18 +183,18 @@ export async function init() {
       const t = S.tools.get(e.id); if (!t) return; if (e.at === 'input' && t.live) t.begun = W.t; Object.assign(t, e, { kind: t.kind, name: e.name ?? t.name }); if (e.at === 'grow') { t.grown = (t.grown ?? 0) + 1; return; }
       if (e.at === 'end') { if (e.void) { come = come.filter(x => x !== t); if (cur?.it === t) drop(); } else if (t.kind !== 'agent') { if (e.ok) t.off = undefined; did(t); } if (t.bg) lastBg = t.cmd; t.over = W.t; S.tools.delete(e.id); if (!S.tools.size) { S.model = 'request'; S.since = W.t; } }
     },
-    bg(e) { if (e.state === 'start') { S.jobs.set(e.id, post(e.id, { kind: 'cmd', name: e.name, cmd: e.cmd ?? lastBg, state: 'run', over: undefined, ...(e.ago && { at: W.t - e.ago }) })); lastBg = null; } else if (e.state === 'out') { const j = S.jobs.get(e.id); if (j) j.tail = e.tail; } else { const j = S.jobs.get(e.id) ?? taskOf(e.id), first = j?.state === 'run'; if (j && j.state !== e.state) { j.state = e.state; j.tail = e.tail ?? j.tail; if (first) { j.over = W.t; const row = log().findLast(r => r.kind === 'run' && r.id === e.id); if (row) { row.state = ''; relog(); } } landed(j); if (first) { after(6, () => { S.jobs.delete(e.id); vend(); }); sfx('drop', { pos: spot('vend', 0.5), delay: 0.45 }); } } if (e.told !== false) noted(e.id, j?.name ?? j?.cmd ?? e.name ?? '', e.state, e.of); } vend(); },
+    bg(e) { if (e.state === 'start') { S.jobs.set(e.id, post(e.id, { kind: 'cmd', name: e.name, cmd: e.cmd ?? lastBg, state: 'run', over: undefined, ...(e.ago && { at: W.t - e.ago }) })); lastBg = null; } else if (e.state === 'out') { const j = S.jobs.get(e.id); if (j) { j.tail = e.tail; tasksDirty = true; } } else { const j = S.jobs.get(e.id) ?? taskOf(e.id), first = j?.state === 'run'; if (j && j.state !== e.state) { j.state = e.state; j.tail = e.tail ?? j.tail; tasksDirty = true; if (first) { j.over = W.t; const row = log().findLast(r => r.kind === 'run' && r.id === e.id); if (row) { row.state = ''; relog(); } } landed(j); if (first) { after(6, () => { S.jobs.delete(e.id); vend(); }); sfx('drop', { pos: spot('vend', 0.5), delay: 0.45 }); } } if (e.told !== false) noted(e.id, j?.name ?? j?.cmd ?? e.name ?? '', e.state, e.of); } vend(); },
     agent(e) {
-      if (!e.state) { const x = taskOf(e.id); if (x && e.step) x.step = e.step; return; }      // 晚一点才知道它属于哪一步
+      if (!e.state) { const x = taskOf(e.id); if (x && e.step) { x.step = e.step; tasksDirty = true; } return; }      // 晚一点才知道它属于哪一步
       const rec = log().findLast(x => x.kind === 'agent' && x.id === e.id), mark = a => { const o = { state: a.state }; if (rec) { Object.assign(rec, o); relog(); } return o; };
-      const team = { kind: 'agent', name: e.name, what: e.what, flow: e.flow, step: e.step }; if (e.was) { const at = W.t - e.sec, a = post(e.id, { ...team, state: e.was, at, over: at + e.took, text: e.text, tok: e.tok }), o = mark(a); S.agents.set(e.id, a); if (!rec && !e.flow) note('do', e.name, { kind: 'agent', id: e.id, ...o }); return crewBoard(); }      // 你在别的会话那会儿做完的：人已经走了，牌子、名单、回看里照样算数
-      if (e.state === 'spawn' && !e.seated && ![...S.agents.values()].some(a => a.state === 'run' || W.t - a.over < 20)) for (const id of S.agents.keys()) { call('clawd', 'dismiss', id); S.agents.delete(id); }      // 上一批早就做完了，又派新的：上一批让座，牌子和名单只数这一批
-      if (e.again) { const a = taskOf(e.id); if (!a) return; Object.assign(a, { state: 'run', at: W.t, over: undefined, text: '' }); S.agents.set(e.id, a); mark(a); call('clawd', 'spawn', a); return crewBoard(); }
+      const team = { kind: 'agent', name: e.name, what: e.what, flow: e.flow, step: e.step }; if (e.was) { const at = W.t - e.sec, a = post(e.id, { ...team, state: e.was, at, over: at + e.took, text: e.text, tok: e.tok }), o = mark(a); S.agents.set(e.id, a); agentsDirty = true; if (!rec && !e.flow) note('do', e.name, { kind: 'agent', id: e.id, ...o }); return crewBoard(); }      // 你在别的会话那会儿做完的：人已经走了，牌子、名单、回看里照样算数
+      if (e.state === 'spawn' && !e.seated && ![...S.agents.values()].some(a => a.state === 'run' || W.t - a.over < 20)) { for (const id of S.agents.keys()) { call('clawd', 'dismiss', id); S.agents.delete(id); } agentsDirty = true; }      // 上一批早就做完了，又派新的：上一批让座，牌子和名单只数这一批
+      if (e.again) { const a = taskOf(e.id); if (!a) return; Object.assign(a, { state: 'run', at: W.t, over: undefined, text: '' }); S.agents.set(e.id, a); agentsDirty = tasksDirty = true; mark(a); call('clawd', 'spawn', a); return crewBoard(); }
       if (e.state === 'spawn') { if (!e.flow) note('do', e.name, { kind: 'agent', id: e.id, lot: e.lot, ord: e.ord, state: 'run' });      // 工作流里的小助手，客户端的聊天记录里不一个个写，只写启动了工作流
-        S.agents.set(e.id, post(e.id, { ...team, state: 'run', at: W.t - (e.sec ?? 0), over: undefined })); call('clawd', 'spawn', e); crewBoard(); if (!e.seated) called(); return; }
-      const a = S.agents.get(e.id); if (!a) return; if (e.tok) a.tok = e.tok;
-      if (e.state === 'step') { a.tool = e.tool; a.text = e.text; call('clawd', 'step', e.id, e); return; }
-      a.state = e.state; a.over = W.t; a.text = e.text ?? ''; crewBoard(); mark(a); call('clawd', 'finish', e.id, e.state, a.over - a.at);      // 回看里还是派它出去的那一条，写上结果和用时，不另起一条
+        S.agents.set(e.id, post(e.id, { ...team, state: 'run', at: W.t - (e.sec ?? 0), over: undefined })); agentsDirty = true; call('clawd', 'spawn', e); crewBoard(); if (!e.seated) called(); return; }
+      const a = S.agents.get(e.id); if (!a) return; if (e.tok) { a.tok = e.tok; tasksDirty = true; }
+      if (e.state === 'step') { a.tool = e.tool; a.text = e.text; tasksDirty = true; call('clawd', 'step', e.id, e); return; }
+      a.state = e.state; a.over = W.t; a.text = e.text ?? ''; agentsDirty = tasksDirty = true; crewBoard(); mark(a); call('clawd', 'finish', e.id, e.state, a.over - a.at);      // 回看里还是派它出去的那一条，写上结果和用时，不另起一条
       if (e.state !== 'stop') reported();
     },
     flow(e) { S.flow = e.name ? e : null; const seats = W.layout.desks.length; call('room', 'flow', S.flow?.run > seats ? { ...S.flow, head: '工作流', plan: [zh`工位已满，另有 ${S.flow.run - seats} 个`] } : S.flow); call('clawd', 'crowd', S.flow); if (!S.flow) { if (flowOn && call('screens', 'kind') === 'note') big('idle', idleData()); flowOn = null; crewBoard(); } },      // 工作流收了，大屏上那几步也撤下，不留一句过时的话
@@ -178,7 +202,7 @@ export async function init() {
     work(e) {
       if (e.state === 'start' && !log().some(r => r.kind === 'flow' && r.id === e.id)) note('do', e.name, { kind: 'flow', id: e.id, lot: e.lot, ord: e.ord, state: 'run' });
       if (e.state === 'start') return void post(e.id, { kind: 'flow', name: e.name, what: e.what, steps: e.steps ?? [], state: 'run', over: undefined, at: W.t - (e.sec ?? 0) });
-      const row = e.state && log().findLast(r => r.kind === 'flow' && r.id === e.id); if (row) { row.state = e.state; relog(); } const w = taskOf(e.id); if (!w) return; if (e.steps) w.steps = e.steps; if (e.state) Object.assign(w, { state: e.state, over: e.took ? w.at + e.took : W.t });
+      const row = e.state && log().findLast(r => r.kind === 'flow' && r.id === e.id); if (row) { row.state = e.state; relog(); } const w = taskOf(e.id); if (!w) return; if (e.steps) w.steps = e.steps; if (e.state) Object.assign(w, { state: e.state, over: e.took ? w.at + e.took : W.t }); tasksDirty = true;
     },
     todo(e) { S.todos = Array.isArray(e.items) ? e.items : []; S.todoStill = e.still; S.todoOld = !!e.old; },
     mail(e) { note('do', e.text, { kind: e.kind ?? 'mail' }); },                   // 不是你说的话（小助手的报告、别的会话、定时任务）：并进聊天记录那行灰字，不单独演
@@ -207,7 +231,7 @@ export async function init() {
       hush(); settle(true); if (cur) { cur.dead = true; cur.stop?.(); cur = null; } come = []; S.model = 'idle'; S.tools.clear(); S.done = { ...e, at: e.seen ? -99 : W.t }; if (e.ask) ON.next(e); const fresh1 = carry(e.files ?? []), came = fresh1.filter(f => !S.files.includes(f)).length;
       if (fresh1.length) S.files = [...fresh1, ...S.files.filter(f => !fresh1.some(n => key(n) === key(f)))];      // files 是这一轮新添的，排最前；以前的接着摆着
       const text = told1(e), had = e.seen && text ? log().findLast(r => r.who === 'claude' && r.text === text) : null, rec = had || (text ? note('claude', text) : null); if (!had && (e.edits ?? fresh1).length) note('files', '', { files: e.edits ?? fresh1 }); S.done.n = rec?.n ?? 0; if (text) spoke();      // n：这份总结在聊天记录里是哪一条，走到她跟前就从那儿看起
-      const id = S.session.id ?? ''; if (!e.seen) ears.set(id, { k: tale(e), heard: !!m.ui?.talking, told: false }); const ear = ears.get(id);      // 说话的窗口正开着，你是看着她做完的：不再冒气泡催你
+      const id = S.session.id ?? ''; if (!e.seen) lruSet(ears, id, { k: tale(e), heard: !!m.ui?.talking, told: false }); const ear = lruGet(ears, id);      // 说话的窗口正开着，你是看着她做完的：不再冒气泡催你
       if (!text) S.done.heard = S.done.told = true; else if (ear?.k === tale(e)) { S.done.heard = ear.heard; S.done.told = ear.told; } else if (!young()) S.done.heard = S.done.told = true;      // 没话要说的，早就做完、又没有新东西的，不冒气泡；你在的时候做完的，换走再回来，照你听到哪了算
       if (e.seen || mute) return setOut();      // 换回来时这一轮早就演完了：只把输出内容摆上
       ges = null; start('done', [e]); if (serving) again(came);
@@ -221,7 +245,7 @@ export async function init() {
     for (const s of list) { let top = s; for (let n = 0; n < 20 && at.has(top.parent); n++) top = at.get(top.parent); lay(top); lay(s); }
     return [...done];
   }
-  function push(e) { past = !!e.past; ON[e.t]?.(e); past = false; if (mute) return; if (e.at !== 'grow') tellUI(); bus.emit('event', e); }
+  function push(e) { past = !!e.past; ON[e.t]?.(e); past = false; if (mute) return; if (e.at !== 'grow') { tellPending = true; if (W.t - lastTellAt >= 0.08) tellUI(); } bus.emit('event', e); }
 
   // ================= 台上 =================
   function start(kind, items, o) {
@@ -366,17 +390,38 @@ export async function init() {
     if (S.compact) return zh`压缩上下文中`; if (S.model === 'think') return zh`思考中`; if (ges?.word) return ges.word; if (S.model === 'idle') return null;
     if (S.tools.size) return running('agent') ? zh`等待子 Agent ${mmss(sec)}` : sec > 4 ? zh`等待中 ${mmss(sec)}` : null; return sec > 4 ? zh`等待模型响应 ${mmss(sec)}` : null;
   }
-  function tellUI() {
-    const todos = todosNow(), board = JSON.stringify([todos, S.todoOld]); if (board !== todoKey) { todoKey = board; call('screens', 'todo', todos, S.todoOld); }      // 白板：条目变了，或者她停下、开工了，都重画
-    const st = status(), rows = ordered(S.sessions.map(s => (s.here && !s.off ? { ...s, state: mine(), say: S.permit ? zh`等待批准` : S.plan ? zh`计划待确认` : undefined } : s))), key = JSON.stringify(rows); if (key !== sesKey) { sesKey = key; call('room', 'sessions', rows); }
+  let cachedTodos = [], lastTodosRef = null, lastTodoOld = null, lastTodoParked = null;
+  let cachedRows = [], lastSessionsRef = null, lastMyState = '', lastMySay = '';
+  let cachedTasks = [], lastTasksAt = -9, lastTellAt = -9, tellPending = false;
+  function tellUI(force = false) {
+    tellPending = false; lastTellAt = W.t;
+    const todoParked = !!parked();
+    if (!todoKey || S.todos !== lastTodosRef || S.todoOld !== lastTodoOld || todoParked !== lastTodoParked) {
+      lastTodosRef = S.todos; lastTodoOld = S.todoOld; lastTodoParked = todoParked;
+      cachedTodos = todosNow();
+      const board = JSON.stringify([cachedTodos, S.todoOld]);
+      if (board !== todoKey) { todoKey = board; call('screens', 'todo', cachedTodos, S.todoOld); }
+    }
+    const todos = cachedTodos, st = status();
+    const myState = mine(), mySay = S.permit ? zh`等待批准` : S.plan ? zh`计划待确认` : undefined;
+    if (!sesKey || S.sessions !== lastSessionsRef || myState !== lastMyState || mySay !== lastMySay) {
+      lastSessionsRef = S.sessions; lastMyState = myState; lastMySay = mySay;
+      cachedRows = ordered(S.sessions.map(s => (s.here && !s.off ? { ...s, state: myState, say: mySay } : s)));
+      const key = JSON.stringify(cachedRows);
+      if (key !== sesKey) { sesKey = key; call('room', 'sessions', cachedRows); }
+    }
+    const rows = cachedRows;
     const me = rows.find(s => s.here), up = me?.parent && rows.find(s => s.id === me.parent); call('ui', 'tip', 'goods', young() ? zh`看看新的输出内容` : zh`看看输出内容`); call('ui', 'tip', 'hero', heroTip());
     call('ui', 'session', { title: S.session.title, from: up ? up.title : '', todo: todos.find(t => t.status === 'doing')?.text ?? null, n: todos.filter(t => t.status === 'done').length, total: todos.length, ctx: S.ctx?.pct ?? null, tidyAt: S.tidyAt, status: st, goods: S.files.filter(f => f.fresh !== false).length, old: older(), news: calls()?.kind === 'done', others: rows.filter(s => s.state === 'wait' && !s.here).length });
     call('ui', 'meter', S.meter ?? { state: 'unknown' });
     const need = S.ask ? zh`等待回答` : S.permit ? zh`等待批准` : S.plan ? zh`计划待确认` : '', title = need ? `${need} · ${TITLE}` : TITLE; if (document.title !== title) document.title = title;   // 窗口在别的后面时，看任务栏也知道在等你。不写是哪个会话：标题会被 Edge 记进历史，存到硬盘上
-    call('ui', 'overview', { session: S.session, status: st, todos, prior: S.todoOld, tasks: tasksNow(), agents: [...S.agents.values()].map(a => ({ ...a, sec: (a.over ?? W.t) - a.at })), ctx: S.ctx?.pct ?? null, tidyAt: S.tidyAt, meter: S.meter ?? { state: 'unknown' }, files: S.files, early: S.early, sessions: rows });
+    const curTasks = tasks(), hasRunning = curTasks.some(t => t.state === 'run');
+    if (tasksDirty || force || (hasRunning && W.t - lastTasksAt >= 0.45)) { tasksDirty = false; lastTasksAt = W.t; cachedTasks = tasksNow(); }
+    const agentsSnap = S.agents.size ? [...S.agents.values()].map(a => ({ ...a, sec: (a.over ?? W.t) - a.at })) : EMPTY_ARR;
+    call('ui', 'overview', { session: S.session, status: st, todos, prior: S.todoOld, tasks: cachedTasks, agents: agentsSnap, ctx: S.ctx?.pct ?? null, tidyAt: S.tidyAt, meter: S.meter ?? { state: 'unknown' }, files: S.files, early: S.early, sessions: rows });
   }
   function update(dt) {
-    for (const w of [...waits]) { if (w.b.dead) { waits.delete(w); w.rej(CUT); } else { const ok = !!w.test(); if (ok || W.t - w.at >= w.max) { waits.delete(w); w.res(ok); } } }
+    if (waits.size) for (const w of [...waits]) { if (w.b.dead) { waits.delete(w); w.rej(CUT); } else { const ok = !!w.test(); if (ok || W.t - w.at >= w.max) { waits.delete(w); w.res(ok); } } }
     if (ges && W.t >= ges.end) { ges = null; call('hero', 'look', null); if (cur?.act) hero(...cur.act); else if (!cur) still = ''; }      // 手势收了尾：转回来做最新的那件
     if (S.link && !S.ask && !S.permit && !S.plan && !S.stop) {
       if (come.length) { if (joins(come[come.length - 1].kind) || W.t - flipAt >= GAP) stage(); }
@@ -384,9 +429,9 @@ export async function init() {
     }
     if (!cur) rest(); if (call('screens', 'kind') === 'agents' && W.t - lastScreen > 0.25 && roll() !== rolled) roster();      // 大屏上挂着名单：谁做完了马上打勾
     const want = calls(); call('ui', 'pop', want);
-    const s = m.label?.bigOn || !S.link || want ? null : status(), nm = W.agentName(); if (s !== lastSub || nm !== lastHeroName) { lastSub = s; lastHeroName = nm; tellUI(); call('label', 'person', 'hero', { text: nm, sub: s, h: 0.12, near: 9, subNear: 9, follow: () => call('hero', 'headTop', _top) ?? null }); }   // 大字立着的时候，头顶不重复同一句。取不到她的头顶就不写，不留在半空
+    const s = m.label?.bigOn || !S.link || want ? null : status(), nm = W.agentName(); if (s !== lastSub || nm !== lastHeroName) { lastSub = s; lastHeroName = nm; tellUI(true); call('label', 'person', 'hero', { text: nm, sub: s, h: 0.12, near: 9, subNear: 9, follow: () => call('hero', 'headTop', _top) ?? null }); }   // 大字立着的时候，头顶不重复同一句。取不到她的头顶就不写，不留在半空
     const was = door; door = atDoor(); if (was !== door) { if (!door) call('label', 'clearBig'); else if (S.stop && shouted?.hold === Infinity) stopBig(); }      // 走进屋里就收；她还停在半路，你回到门口，再立起来
-    uiGate += dt; if (uiGate > 0.5) { uiGate = 0; tellUI(); }
+    uiGate += dt; if (tellPending || uiGate > 0.5) { uiGate = 0; if (tellPending || S.model !== 'idle' || S.tools.size || S.agents.size || S.jobs.size || cur || ges || S.ask || S.permit || S.plan) tellUI(); }
   }
   const _top = W.camera.position.clone();
 
@@ -406,14 +451,14 @@ export async function init() {
   let chat = null, quiz = null;
   // 窗口开着，她就对着你：闲着的话手上什么都不做。t 上记的这几样，收起窗口的时候要用
   function face(t, d) {
-    Object.assign(t, { s: S, d, free: idle(), ear: d && { k: tale(d), heard: true, told: d.told } }); if (d) { d.heard = true; ears.set(S.session.id ?? '', t.ear); }
+    Object.assign(t, { s: S, d, free: idle(), ear: d && { k: tale(d), heard: true, told: d.told } }); if (d) { d.heard = true; lruSet(ears, S.session.id ?? '', t.ear); }
     if (t.free) { hush(); telling = true; ges = null; if (!cur) hero('sum'); } t.my = tells; parted++; call('label', 'clearBig'); return t;
   }
   // 同一个会话重摆了一次（断开又连上、小模组换了新的、窗口停过一下）：你开着的不收，只把它们指着的现场换成新的。
   // 字写到一半，框一换，正选着的字就断了；用语音输入的，Edge 还会整个崩掉
   function stay() {
     if (chat) {                                                // 这当中她又做完一轮：那份总结你还没看过，收起窗口照样提醒你。还是原来那一轮，就接着算你在看
-      const d = S.done, old = chat.s.done, same = old && d && told1(d) === told1(old) && tale(d) === tale(old); if (d && !same && told1(d)) { d.heard = !chat.d; d.told = false; ears.set(S.session.id ?? '', { k: tale(d), heard: d.heard, told: false }); }
+      const d = S.done, old = chat.s.done, same = old && d && told1(d) === told1(old) && tale(d) === tale(old); if (d && !same && told1(d)) { d.heard = !chat.d; d.told = false; lruSet(ears, S.session.id ?? '', { k: tale(d), heard: d.heard, told: false }); }
       face(chat, same && chat.d ? d : null);
     }
     if (!quiz) return;
@@ -429,7 +474,7 @@ export async function init() {
     const r = call('ui', 'talk', { rows: log(), sum: !!d, from: d?.n, goods: () => t.s.files, busy, note, text: had, next, onPreview: f => bus.emit('preview', f) }); call('player', 'come'); if (anew) chatter(3);
     Promise.resolve(r).then(r => {
       const { s, d, ear, free, my } = t; if (chat === t) chat = null; if (free) { if (my === tells) telling = false; still = ''; } if (d && r?.end) d.told = ear.told = true; const word = r?.text, stuck = !!word && (!S.link || asleep()), left = word ? (stuck ? word : '') : r?.gone ? '' : r?.draft ?? ''; if (left) own(id) === id ? drafts.set(id, left) : giveBack(id, left);      // stuck：你打字这会儿信号断了、体力用完了
-      if (S !== s) return; const saw = (r?.files ?? []).filter(f => f.fresh !== false); if (saw.length) { for (const f of saw) f.fresh = false; if (shown === S.files) setOut(); tellUI(); }      // 右边列出来过的，都算看过
+      if (S !== s) return; const saw = (r?.files ?? []).filter(f => f.fresh !== false); if (saw.length) { for (const f of saw) f.fresh = false; if (shown === S.files) setOut(); tellUI(true); }      // 右边列出来过的，都算看过
       if (stuck) sayUI(S.link ? zh`体力用完，她睡着了` : zh`连接断开`, zh`字替你留着，恢复以后再说`); else if (word) { const now = busy(); if (!now) sent = { text: word, at: W.t }; bus.emit('message', { text: word, busy: now, session: id }); } leave(word && !stuck ? 1.5 : 0);
     });
   }
@@ -444,7 +489,7 @@ export async function init() {
     const r = call('ui', 'deliver', { files: S.files, recap: S.done?.files?.length ? S.done.recap?.[0] : null, onPick: i => { call('room', 'pickGoods', i); if (S.model === 'idle') call('hero', 'look', i < 0 ? null : call('room', 'topOf', i)); }, onPreview: f => bus.emit('preview', f) });      // 上一轮留下的输出内容，不配这一轮的总结
     Promise.resolve(r).then(v => {
       serving = false; call('room', 'pickGoods', -1); call('player', 'unfocus', 0.5, true); if (S !== s0) return; if (v?.taken) { for (const f of mine) f.fresh = false; if (had) sayUI(young() ? zh`这几个看过了` : zh`都看过了`, zh`文件还在原来的地方，没有搬动`, { level: 'done' }); }      // 只收你眼前这一批：看的时候她又交来的，不算看过
-      if (!cur?.held) setOut({ show: true }); tellUI();      // 看的时候她又写成的，这会儿落下来；她正等着送，就让她自己摆
+      if (!cur?.held) setOut({ show: true }); tellUI(true);      // 看的时候她又写成的，这会儿落下来；她正等着送，就让她自己摆
     });      // "先放着"不算看过，粉点留着
   }
   // 半路打开，或者往后跳一段：先把这之间的事一口气记进来（fn 里照常 push），再照现在的样子把现场摆好
@@ -452,11 +497,11 @@ export async function init() {
     mute = true; try { fn(); } finally { mute = false; } cutAll(); still = todoKey = sesKey = rolled = ''; come = live().slice(-1); relog();
     if (S.ctx) call('room', 'stack', S.ctx.pct ?? null, {}); for (const c of call('clawd', 'list') ?? []) if (!S.agents.has(c.id)) call('clawd', 'dismiss', c.id);
     for (const [id, a] of S.agents) { if (a.state !== 'run') { call('clawd', 'finish', id, a.state, a.over - a.at); continue; } call('clawd', 'spawn', { ...a, seated: true }); if (a.tool) call('clawd', 'step', id, a); }
-    vend(); if (S.files.length) setOut(); if (S.stop) stopBig(); tellUI(); if (keeps) stay(); keeps = false; call('ui', 'tidy', S.session.id ?? '', S.ask);
+    vend(); if (S.files.length) setOut(); if (S.stop) stopBig(); agentsDirty = tasksDirty = true; tellUI(true); if (keeps) stay(); keeps = false; call('ui', 'tidy', S.session.id ?? '', S.ask);
   }
   let keeps = false;                                                               // 这回重摆的还是同一个会话：你开着的窗口留着
-  const reset = ({ swap = false, drop = false, tape = false, again = false, anew } = {}) => { mute = false; keeps = again; if (anew != null) { serial = logs[anew]?.base ?? serial; delete logs[anew]; delete chores[anew]; heirs.delete(anew); }      // anew：这个会话的记录要从头重来一遍，旧的那份先扔掉。编号也从原来那个号排起：没变的行号不变，你翻到哪儿、展开了哪行都不动
-    hush(); cutAll(); flipAt = -9; waits.clear(); sent = shown = null; serving = false; if (!swap) { drafts.clear(); backs.clear(); heirs.clear(); asides.clear(); ears.clear(); } if (!keeps || !(chat || quiz)) part(); flowOn = bgOn = lastBg = null; rolled = ''; if (!swap) { logs = {}; chores = {}; serial = 0; } else if (drop) delete chores[S.session.id ?? '']; sesKey = todoKey = ''; call('ui', 'clear', tape ? 'tape' : again ? 'again' : swap ? 'swap' : 'quiet');      // tape：重演里跳来跳去，你开着的回看和总览不收。again：还是这个会话，照现在的样子重摆一次，你开着的都不收
+  const reset = ({ swap = false, drop = false, tape = false, again = false, anew } = {}) => { mute = false; keeps = again; if (anew != null) { serial = logs.get(anew)?.base ?? serial; logs.delete(anew); chores.delete(anew); heirs.delete(anew); }      // anew：这个会话的记录要从头重来一遍，旧的那份先扔掉。编号也从原来那个号排起：没变的行号不变，你翻到哪儿、展开了哪行都不动
+    hush(); cutAll(); flipAt = -9; waits.clear(); sent = shown = null; serving = false; if (!swap) { drafts.clear(); backs.clear(); heirs.clear(); asides.clear(); ears.clear(); } if (!keeps || !(chat || quiz)) part(); flowOn = bgOn = lastBg = null; rolled = ''; if (!swap) { logs.clear(); chores.clear(); serial = 0; } else if (drop) chores.delete(S.session.id ?? ''); sesKey = todoKey = ''; lastTodosRef = lastSessionsRef = null; agentsDirty = tasksDirty = true; call('ui', 'clear', tape ? 'tape' : again ? 'again' : swap ? 'swap' : 'quiet');      // tape：重演里跳来跳去，你开着的回看和总览不收。again：还是这个会话，照现在的样子重摆一次，你开着的都不收
     const keep = S.sessions; S = fresh(); S.sessions = keep; W.power = 1; call('clawd', 'clear'); call('room', 'deliver', null); call('room', 'flow', null); call('clawd', 'crowd', null); vend(); call('label', 'clearBig'); call('ui', 'wait', null); call('ui', 'sub', null); call('ui', 'banner', null); call('screens', 'mark', null); call('screens', 'todo', []); big('idle', idleData()); };
 
   // 还没说出去的字，每个会话一份：存着的，加上框里正写着的

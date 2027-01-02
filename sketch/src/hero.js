@@ -4,10 +4,12 @@
 import { THREE, W, bus, PAL, FONT, mat, add, block, rod, ball, group, contact, canvasTex, roundRect, clamp, lerp, damp, smooth, angDelta, deg, v3, rng, wait } from 'cw/core.js';
 import { zh } from 'cw/lang.js';
 import { build as buildHer } from 'cw/hero-model.js';
+import { resolveAvatarEntry } from 'cw/avatars.js';
 import { path, out as nudgeOut, clear as room, layer } from 'cw/nav.js';
 import { SIT, measure } from 'cw/hero-sit.js';
 
 const TALL = 1.58, TAU = Math.PI * 2;
+const SIDES = ['L', 'R'], SPINE_BONES = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head'], LEGS = ['left', 'right'], MOODS = ['smile', 'sad', 'relax'], REPS = ['repA', 'repB'];
 const rand = rng(20261222), between = (a, b) => a + (b - a) * rand();
 const Q = () => new THREE.Quaternion(), X = v3(1, 0, 0), Y = v3(0, 1, 0), Z = v3(0, 0, 1);
 
@@ -83,13 +85,28 @@ class QSpring {                                                // 旋转也走�
   }
 }
 
-// ---- 取模型：就在旁边的 hero 文件夹里。打成一个文件的那份草图，模型编在网页里，从那儿拿 ----
-async function fetchHer() {
-  const inside = document.getElementById('her'); if (inside) { const s = atob(inside.textContent), b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); inside.remove(); return b.buffer; }
-  const r = await fetch('./hero/claude-chan.vrm'); if (!r.ok) throw new Error('模型没读到 ' + r.status); return r.arrayBuffer();
+// ---- 取模型：支持内置及 hero 目录下的 VRM 模型 ----
+async function fetchHer(avatarId, signal) {
+  if (!avatarId || avatarId === 'claude-chan') {
+    const inside = document.getElementById('her');
+    if (inside) {
+      const s = atob(inside.textContent), b = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+      return b.buffer;
+    }
+  }
+  const entry = resolveAvatarEntry(W.avatars, avatarId);
+  const r = await fetch(entry.file, signal ? { signal } : undefined);
+  if (!r.ok) throw new Error('模型没读到 ' + r.status + ' (' + entry.file + ')');
+  return r.arrayBuffer();
 }
-try { caches.delete('claude-office-model-v1').catch(() => {}); } catch { /* 没有就算了 */ }      // 以前从网上取来、存在本地的替身，用不着了
-const early = W.q.get('hero') === '0' ? null : fetchHer(); early?.catch(() => {});      // 代码一到就开始读，不等房间搭完
+try { caches.delete('claude-office-model-v1').catch(() => {}); } catch { /* 没有就算了 */ }
+const initialAvatarId = W.activeAvatarId?.() ?? 'claude-chan';
+let earlyFailed = false;
+const early = !initialAvatarId ? null : {
+  id: initialAvatarId,
+  p: fetchHer(initialAvatarId).catch(e => { earlyFailed = true; throw e; }),
+};
 
 // ---- 占位人形：同样的身高和位置，模型没到时先用它；坐着站着都跟着骨架走 ----
 function dummy(parent) {
@@ -148,7 +165,7 @@ export async function init() {
   const SPOTS = { keys: [b.work, r0 + .2], cup: [b.work + 18, r0 + .16], phone: [b.work - 20.5, r0 + .18], doc: [b.read, r0 + .2], stack: [b.read + 40, r0 + .3] };    // 桌子没装时的估计位置
   const spotAt = (n, out) => B.spot ? B.spot(n, out) : out.set(b.at(...SPOTS[n]).x, DH, b.at(...SPOTS[n]).z), spotRy = n => B.spotRy ? B.spotRy(n) : yawOf(SPOTS[n][0]);
   const seatM = measure(B.chair, F0), root = group(W.scene, 0, 0, 0, 0, 'hero');
-  const ghost = dummy(root), shade = [contact(root, .34, .26, { soft: .3, a: .3, z: .1, round: .15 }), contact(root, .24, .12, { soft: .07, a: .32, z: .1, round: .06 })], shadeA = shade.map(m => m.material.opacity);
+  const ghost = dummy(root), shade = [contact(root, .34, .26, { soft: .3, a: .3, z: .1, round: .15, fresh: true }), contact(root, .24, .12, { soft: .07, a: .32, z: .1, round: .06, fresh: true })], shadeA = shade.map(m => m.material.opacity);
   const props = makeProps(B.cup, B.phone);
   let rig = null;
 
@@ -183,10 +200,10 @@ export async function init() {
     const z = y % 12, sip = !hold && y > 3 && z > 3.2 && z < 5.4 && left > 2.6; both(sip ? 'H5s' : 'H5'); T.hp = sip ? 5 : 4; T.cp = sip ? -2 : 1; T.gap = .26; if (sip) T.shut = .55 * smooth(3.5, 3.9, z) * smooth(5.4, 5, z); T.relax = .3; T.smile = .12; sway(x, .006, 8); if (left < 2.3 && sat()) { T.face = cupYaw + (cupHand === 'L' ? -.22 : .22); T.gap = .17; T.cp = 7; T.hy = cupHand === 'L' ? 12 : -12; T.hp = 18; }      // 要放下了：身子先转过去，再送手
   }
   // 敲键盘：强度由外面给；没有就按"敲一阵、停一下"的固定节奏
-  const keys = { next: 0, side: 1, l: 0, r: 0, jL: [0, 0, 0], jR: [0, 0, 0], tap: { L: [9, 9, 9, 9], R: [9, 9, 9, 9], on: { L: 0, R: 0 }, near: {}, c: v3(), n: v3() }, f: 0, up: false };      // tap：食指到小指，每根离它自己敲下去那一刻过了多久
+  const keys = { next: 0, side: 1, l: 0, r: 0, jL: [0, 0, 0], jR: [0, 0, 0], dL: [0, 0, 0], dR: [0, 0, 0], tap: { L: [9, 9, 9, 9], R: [9, 9, 9, 9], on: { L: 0, R: 0 }, near: {}, c: v3(), n: v3() }, f: 0, up: false };      // tap：食指到小指，每根离它自己敲下去那一刻过了多久
   // 半路被叫去干别的，手里的茶杯、手机还没放回去：身子先朝着那边，把东西放稳了再转走。朝着玩家说话的时候不管，那边先回头
   const homing = dt => { if (!sat()) return; for (const n in props) { const p = props[n]; if (!p.at && p.g > .25 && T.prop !== n) T.gap = Math.max(T.gap, .25); } if (T.face === 'front' || T.face === 'hold') return; for (const [n, ry, s, gap, cp] of [['phone', spotRy('phone'), phoneHand, .115, 13], ['cup', cupYaw, cupHand, .16, 8]]) { const p = props[n]; if (p && T.prop !== n && (p.k > 0 || p.g > .55)) { T.face = ry + (n === 'cup' ? s === 'L' ? -.22 : .22 : s === 'L' ? .04 : -.04); T.gap = gap; T.cp = cp; T.L = T.R = 'EDGE'; if ((S.name === 'type' || S.name === 'run') && tailAt < 0 && W.t - S.at < .3) { S.at += dt; S.vAt += dt; S.vEnd += dt; } return; } } };      // 刚叫她敲键盘：等手空出来再从头敲，不然键盘先响
-  const keyed = dt => { const p = keys.tap; let any = false; for (const s of ['L', 'R']) { const a = arm[s], n = a.key?.at === 'keys' && sat(); p.near[s] = n; any ||= n; p.on[s] = damp(p.on[s], n && T[s] === 'KB' && !(a.go > .05) ? 1 : 0, 14, dt); } if (!any) return null; const ry = spotRy('keys'); spotAt('keys', p.c); p.n.set(-Math.sin(ry) * .06, .9982, -Math.cos(ry) * .06); p.c.y += .0145; p.c.addScaledVector(p.n, .0148); return p; };      // 键帽顶面在哪、朝哪
+  const keyed = dt => { const p = keys.tap; let any = false; for (const s of SIDES) { const a = arm[s], n = a.key?.at === 'keys' && sat(); p.near[s] = n; any ||= n; p.on[s] = damp(p.on[s], n && T[s] === 'KB' && !(a.go > .05) ? 1 : 0, 14, dt); } if (!any) return null; const ry = spotRy('keys'); spotAt('keys', p.c); p.n.set(-Math.sin(ry) * .06, .9982, -Math.cos(ry) * .06); p.c.y += .0145; p.c.addScaledVector(p.n, .0148); return p; };      // 键帽顶面在哪、朝哪
   function typing(x, dt, slow = 1) {
     const p = S.o.pulse ? clamp(S.o.pulse() || 0) : (x % 3.4 < 2.7 ? .8 : 0); T.gap = .13; T.face = 'work'; if (!sat() || G.ph) return p;
     if (p > .05 && W.t > keys.next - .07 && x > .4 && !keys.up) { keys.up = true; keys.side = rand() < .82 ? -keys.side : keys.side; const r = rand(); keys.f = r < .36 ? 0 : r < .68 ? 1 : r < .88 ? 2 : 3; keys.tap[keys.side > 0 ? 'L' : 'R'][keys.f] = -.07; }      // 先抬这一根，再落
@@ -195,7 +212,9 @@ export async function init() {
       if (rand() < .35) { const j = l ? keys.jL : keys.jR; j[0] = between(-.028, .03); j[2] = between(-.02, .02); }
       bus.emit('hero:key', { left: l });
     }
-    T.dL = [keys.jL[0], keys.l * .0012, keys.jL[2]]; T.dR = [keys.jR[0], keys.r * .0012, keys.jR[2]]; both('KB');
+    keys.dL[0] = keys.jL[0]; keys.dL[1] = keys.l * .0012; keys.dL[2] = keys.jL[2];
+    keys.dR[0] = keys.jR[0]; keys.dR[1] = keys.r * .0012; keys.dR[2] = keys.jR[2];
+    T.dL = keys.dL; T.dR = keys.dR; both('KB');
     return p;
   }
   const nudge = () => W.t - S.nudge;
@@ -379,24 +398,27 @@ export async function init() {
   // 他身上有 taken 这一格，就是会举着等到她接；没有的话只在他举着的那一秒里接，赶不上就不伸手
   const G = { ph: '', at: 0, s: null, c: null, n: 0, i: 0, h: 'L', r: 0 }, took = new WeakMap(), BUSY = new Set(['ask', 'permit', 'allow', 'deny', 'plan', 'halt', 'present', 'fail', 'sum', 'sleep', 'wake', 'offline', 'greet', 'accept', 'compact', 'stretch', 'call', 'pose', 'praise']);
   const offers = (s, t) => { const c = s.occ; if (!c || took.get(c) === c.resultAt) return false; return c.state === 'hand' ? 'taken' in c ? !c.taken : t - c.t0 < .5 : c.state === 'walk' && Math.hypot(c.x - s.x, c.z - s.z) < 1.4; };
+  const findOffer = (q, t) => q.find(s => offers(s, t) && s.occ.state === 'hand') ?? q.find(s => offers(s, t));
+  const handoffTo = (ph, s, t) => { G.ph = ph; G.at = t; if (s) { G.s = s; G.c = s.occ; G.r = 0; } };
   const stackTop = o => { spotAt('stack', o); o.y += .008 + (W.mods.room?.stackTop?.() ?? clamp(W.mods.director?.S?.ctx?.pct ?? 0) * .27); return o; };
   function handoff(t, dt) {
-    const q = W.mods.clawd?.spots; if (!q) return; const reps = ['repA', 'repB'], find = () => q.find(s => offers(s, t) && s.occ.state === 'hand') ?? q.find(s => offers(s, t)), to = (ph, s) => { G.ph = ph; G.at = t; if (s) { G.s = s; G.c = s.occ; G.r = 0; } };
+    const q = W.mods.clawd?.spots; if (!q) return;
+    if (!G.ph && !q.some(s => s.occ)) return;
     if (!sat() || moving || BUSY.has(S.name)) { G.ph = ''; G.n = 0; return; }
-    if (!G.ph) { const s = find(); if (!s) return; G.n = 0; to('meet', s); if (props.cup?.k > .3) S.vEnd = t; }
-    S.at += dt; S.vAt += dt; S.vEnd += dt; const x = t - G.at, c = G.c, keep = { smile: Math.max(.3, T.smile) };
-    clear(); Object.assign(T, keep, { L: 'EDGE1', R: 'EDGE1', lag: .03, turn: 190, gap: .13, cp: 6, face: clampTo(G.s) }); const cur = reps[G.i], old = reps[1 - G.i];
+    if (!G.ph) { const s = findOffer(q, t); if (!s) return; G.n = 0; handoffTo('meet', s, t); if (props.cup?.k > .3) S.vEnd = t; }
+    S.at += dt; S.vAt += dt; S.vEnd += dt; const x = t - G.at, c = G.c, keepSmile = Math.max(.3, T.smile);
+    clear(); T.smile = keepSmile; T.L = T.R = 'EDGE1'; T.lag = .03; T.turn = 190; T.gap = .13; T.cp = 6; T.face = clampTo(G.s); const cur = REPS[G.i], old = REPS[1 - G.i];
     if (G.ph === 'meet') {
       T.look = c.head; if (x < .1) G.h = angDelta(yaw, angTo(G.s)) >= 0 ? 'L' : 'R'; if (G.n) { T.prop = cur; T.grip = other(G.h); T[other(G.h)] = 'BOARD'; }
-      if (G.s.occ !== c || x > 5) { G.n ? to('file') : G.ph = ''; return; }
+      if (G.s.occ !== c || x > 5) { G.n ? handoffTo('file', null, t) : G.ph = ''; return; }
       if (c.state !== 'hand' || (!G.r && x < .4)) return; const a = t - c.t0; G.r ||= a > .2 ? t : 0; if (!G.r) return; T[G.h] = 'TAKE'; T.cp = 17; T.gap = .1;
       if (t - G.r > .45 || (!('taken' in c) && a > 1)) {
-        G.i = 1 - G.i; G.n++; const p = props[reps[G.i]]; p.from.copy(c.head); p.from.y += .13; p.k = 1; p.in = p.g = p.flat = 0; p.side = G.h; p.m = 0; p.grip = G.h; p.drop = null; c.taken = t; took.set(c, c.resultAt); bus.emit('hero:hand', 'take'); to('got');
+        G.i = 1 - G.i; G.n++; const p = props[REPS[G.i]]; p.from.copy(c.head); p.from.y += .13; p.k = 1; p.in = p.g = p.flat = 0; p.side = G.h; p.m = 0; p.grip = G.h; p.drop = null; c.taken = t; took.set(c, c.resultAt); bus.emit('hero:hand', 'take'); handoffTo('got', null, t);
       }
     } else if (G.ph === 'got') {
       T.prop = cur; if (G.n > 1) { T.prop2 = old; T.grip2 = other(G.h); } if (x < .4) { T.grip = G.h; T[G.h] = 'TAKE'; T.cp = 15 - 12 * x; T.look = c.head; if (G.n > 1) T[other(G.h)] = 'BOARD'; return; }
       both('BOARD'); T.gap = .17; if (x < 1.15) { T.look = 'held'; T.hp = 12; T.shake = 3 * Math.sin(x * 9); } else { T.look = c.head; T.nod = 10 * bump(x, 1.2, .34); T.smile = .5; }       // 看一眼，再抬头朝他点一下
-      const s = x > .9 ? find() : null; if (s) to('meet', s); else if (x > 1.65) to('file');
+      const s = x > .9 ? findOffer(q, t) : null; if (s) handoffTo('meet', s, t); else if (x > 1.65) handoffTo('file', null, t);
     } else {
       // 纸堆高的时候：先在跟前把纸举过堆顶再往前放，放完先抽回来再落手，两头都不从纸里穿。
       // 再高就到她脸前了，举纸会挡脸：坐开一点，手停在胸前往上一送，纸自己滑上堆顶
@@ -405,8 +427,8 @@ export async function init() {
       else if (x > a && x < out) { T.L = T.R = 'LAY'; T.gap = .1; T.dL = T.dR = [0, h + k * (.02 + .08 * lift), -.1 * k * lift]; }
       else if (x < end) { both('BOARD'); T.gap = lerp(.1, .24, k); T.dL = T.dR = [0, h + .06 * k, -.12 * k]; }
       else { T.gap = lerp(.1, .27, k); T.dL = T.dR = [.02 * k, 0, -.055 * k]; }
-      if (!down) { T.prop = cur; if (G.n > 1) T.prop2 = old; T.grip2 = 'mid'; } else for (const n of reps) { const p = props[n]; if (p.k > .5 && p.drop == null) { p.drop = 0; p.up = tall; p.from.copy(p.obj.position); p.q0 = p.obj.quaternion.clone(); } }
-      if (x > end + .2) { const s = find(); G.n = 0; if (s) to('meet', s); else G.ph = ''; }
+      if (!down) { T.prop = cur; if (G.n > 1) T.prop2 = old; T.grip2 = 'mid'; } else for (const n of REPS) { const p = props[n]; if (p.k > .5 && p.drop == null) { p.drop = 0; p.up = tall; p.from.copy(p.obj.position); p.q0 = p.obj.quaternion.clone(); } }
+      if (x > end + .2) { const s = findOffer(q, t); G.n = 0; if (s) handoffTo('meet', s, t); else G.ph = ''; }
     }
   }
   // 这些事得坐在台前做：她站在别处时先走回来，坐稳了再从头演
@@ -519,7 +541,7 @@ export async function init() {
         if (d - s < (last ? .012 : .16)) { m.pts.shift(); if (!m.pts.length) { speed = 0; spot = p; } } spin(want, deg(330), 10, dt);
       } else {
         // 停下来带一点余势：到站了收在那一点上，半路被叫住就再滑出去十厘米，不是一下子钉死。拆成小步算：一帧只算一步的话，帧数低、重演开快了，会越拉越远，把她甩出屋子
-        speed = Math.max(0, speed - 4 * dt); for (let left = dt; left > 1e-5; left -= STEP) { const h = Math.min(left, STEP); for (const k of ['x', 'z']) { glide[k] += ((spot ? (spot[k] - pos[k]) * 144 : 0) - glide[k] * (spot ? 24 : 10)) * h; pos[k] += glide[k] * h; } } if (moving) want = moving.ry; spin(want, deg(T.turn * 1.25), 9, dt);
+        speed = Math.max(0, speed - 4 * dt); for (let left = dt; left > 1e-5; left -= STEP) { const h = Math.min(left, STEP), dampG = spot ? 24 : 10, kG = spot ? 144 : 0; glide.x += ((spot ? (spot.x - pos.x) * kG : 0) - glide.x * dampG) * h; pos.x += glide.x * h; glide.z += ((spot ? (spot.z - pos.z) * kG : 0) - glide.z * dampG) * h; pos.z += glide.z * h; } if (moving) want = moving.ry; spin(want, deg(T.turn * 1.25), 9, dt);
         if (moving) { const off = Math.abs(angDelta(yaw, want)); if (moving.seat) { if (off < .7) { mode = 'down'; Object.assign(step, { t: 0, k: moving.sp > 1.25 ? 1.35 : 1, x: ch.x, z: ch.z, cy: ch.ry, ry: moving.ry, px: pos.x, pz: pos.z, look: Math.sign(angDelta(moving.ry, toward(ch))) || 1 }); park = null; } } else if (off < .1) arrive(); }
       }
     }
@@ -635,8 +657,9 @@ export async function init() {
       a.lq.multiply(_dq.setFromAxisAngle(X, tw * .5)); a.hq.copy(a.uq).multiply(a.lq).invert().multiply(_q2);
     }
   }
+  const linkBone = (from, to) => _a.subVectors(R[to], R[from]).applyQuaternion(q.torso);
   function body(t, dt) {
-    for (const s of ['L', 'R']) { const a = arm[s]; if (T[s] !== a.want) { a.want = T[s]; a.at = t + T.lag; } if (t >= a.at) a.now = a.want; }
+    for (const s of SIDES) { const a = arm[s]; if (T[s] !== a.want) { a.want = T[s]; a.at = t + T.lag; } if (t >= a.at) a.now = a.want; }
     // 看的目标 → 头管一大半，胸口补一点；头按世界方向追，身体转的时候眼睛还钉在目标上
     const slow = clamp(T.fast, .5, 1.6), walking = moving && !sat() && mode === 'stand' && moving.pts?.length; let hy = faceTo + deg(T.hy), hp = deg(T.hp); const tgt = lookPoint(walking ? null : T.keep ? T.look : T.gz ?? (gaze || T.look)); eyesOn = tgt ? _look.copy(tgt) : null;
     if (tgt) { world(headP, _eye).y += .06; const dx = tgt.x - _eye.x, dz = tgt.z - _eye.z; hy = Math.atan2(dx, dz) + deg(T.shake);
@@ -656,10 +679,10 @@ export async function init() {
     const yl = clamp(angDelta(yaw + cy, J.hy.x), -.66, .66) + idleY, pl = clamp(J.hp.x + deg(T.nod) - cp + idleP, -.42, .5);
     q.neck.setFromEuler(_eu.set(pl * .38, yl * .42, -J.hr.x * .35 - cr * .5)); q.head.setFromEuler(_eu.set(pl * .62, yl * .58, -J.hr.x * .65 - cr * .4));
     // 正着推一遍骨架
-    const link = (from, to) => _a.subVectors(R[to], R[from]).applyQuaternion(q.torso); q.torso.copy(q.hips); chestP.copy(hipsP).add(link('hips', 'spine')); q.torso.multiply(q.spine); chestP.add(link('spine', 'chest')); q.torso.multiply(q.chest); chestP.add(link('chest', 'upperChest')); q.torso.multiply(q.upperChest);
-    headP.copy(chestP).add(link('upperChest', 'neck')); q.headW.copy(q.torso).multiply(q.neck); headP.add(_a.subVectors(R.head, R.neck).applyQuaternion(q.headW)); q.headW.multiply(q.head);
-    for (const s of ['L', 'R']) {
-      const a = arm[s], sh = a.shoulder.copy(chestP).add(link('upperChest', a.n + 'UpperArm')); solve(s, sh);
+    q.torso.copy(q.hips); chestP.copy(hipsP).add(linkBone('hips', 'spine')); q.torso.multiply(q.spine); chestP.add(linkBone('spine', 'chest')); q.torso.multiply(q.chest); chestP.add(linkBone('chest', 'upperChest')); q.torso.multiply(q.upperChest);
+    headP.copy(chestP).add(linkBone('upperChest', 'neck')); q.headW.copy(q.torso).multiply(q.neck); headP.add(_a.subVectors(R.head, R.neck).applyQuaternion(q.headW)); q.headW.multiply(q.head);
+    for (const s of SIDES) {
+      const a = arm[s], sh = a.shoulder.copy(chestP).add(linkBone('upperChest', a.n + 'UpperArm')); solve(s, sh);
       const w = (a.key.at ? 15 : 12.5) * T.fast * (walking ? .8 : 1); a.su.to(a.uq, w, .82, dt); a.sl.to(a.lq, w * 1.08, .8, dt); a.sh.to(a.hq, w * 1.15, .78, dt);
       a.hold = (a.key.at === 'chair' || a.key.at === 'edge' || a.key.at === 'head' || a.key.at === 'lap') && a.su.q.angleTo(a.uq) < .07 ? Math.min(1, (a.hold ?? 0) + dt * 3) : 0; if (a.hold) { const g = 1 - Math.exp(-dt * 60 * a.hold); a.su.q.slerp(a.uq, g); a.sl.q.slerp(a.lq, g); a.sh.q.slerp(a.hq, g); } a.calm = damp(a.calm ?? 0, a.key.at || a.key.still ? 1 : 0, 6, dt);      // 搁稳了就钉住：呼吸只动身子，搭着扶手、按在桌上的手不跟着上下浮
       const wr = deg(s === 'L' ? T.wristL : T.wristR), swing = armSwing * a.k; a.U.copy(a.su.q); if (swing) a.U.premultiply(_dq.setFromAxisAngle(X, swing)); a.F.copy(a.sl.q); a.H.copy(a.sh.q).multiply(_dq.setFromAxisAngle(Z, -wr * a.k)); { _s.set(a.k, 0, 0).applyQuaternion(a.H); const w0 = Math.acos(clamp(_s.x * a.k, -1, 1)); if (w0 > 1.13) a.H.premultiply(_dq.setFromAxisAngle(_n.set(0, -a.k * _s.z, a.k * _s.y).normalize(), 1.13 + .23 * (1 - Math.exp((1.13 - w0) / .23)) - w0)); }      /* 手腕最多弯到 78 度：换动作时小臂先到、手后到，中间会对折 */
@@ -683,7 +706,7 @@ export async function init() {
     if (t >= blinkAt && blinkT > .3) { blinkT = 0; blinkAt = t + (rand() < .15 ? .32 : between(2.5, 6)); } blinkT += dt;
     if (T.calm < .3) blinkAt = Math.max(blinkAt, t + .1);
     const bl = blinkT < .07 ? blinkT / .07 : blinkT < .11 ? 1 : 1 - smooth(.11, .24, blinkT);
-    for (const n of ['smile', 'sad', 'relax']) face[n] = damp(face[n], T[n], 6, dt); face.shut = damp(face.shut, T.shut, 12, dt);
+    for (const n of MOODS) face[n] = damp(face[n], T[n], 6, dt); face.shut = damp(face.shut, T.shut, 12, dt);
     if (mouthOn && t > mouthNext) { mouthNext = t + between(.11, .2); mouthTo = rand() < .2 ? .02 : between(.07, .21); mouthOu = rand() < .3 ? 1 : 0; } if (!mouthOn) mouthTo = 0; mouth = damp(mouth, mouthTo, 18, dt);
     if (!rig) return; const f = rig.face; f('blink', Math.max(bl, face.shut)); f('happy', face.smile); f('sad', face.sad); f('relaxed', face.relax); f('ee', mouth * (mouthOu ? .3 : 1)); f('ih', mouth * (mouthOu ? .8 : 0));          // 扁一点的嘴形；aa、oh 在这个模型上是个黑圆点
   }
@@ -698,6 +721,7 @@ export async function init() {
   const world = (v, out) => out.copy(v).applyAxisAngle(Y, yaw).add(pos);
   // 拿、放都分两步：先是手贴上去（p.g），贴住了东西才跟着手走（p.k）；放回去反过来。[贴上去几秒, 端起来几秒]
   const PACE = { cup: [.9, .62], phone: [.74, .6], note: [.3, .36], pen: [.32, .36] }, HALF = { slip: .146, plan: .135, board: .1575, repA: .122, repB: .122, note: .045 }, desk = { y: DH, bumps: [] };
+  const _bumpCup = { x: 0, z: 0, r: .05, h: .07 }, _bumpMouse = { x: 0, z: 0, r: .045, h: .03 }, _bumpPhone = { x: 0, z: 0, r: .05, h: .014 };
   function pace(n, p, held, dt, wait) {      // wait：要拿的那只手还占着（见 carry）。先赶紧放下（rush），放稳了手再去取，不然牌子没人拿、自己悬在半空
     if (held || !(p.g > 0)) p.rush = false; const [a, b] = PACE[n] ?? [.32, .54], go = held ? 1 : p.rush ? 2.4 : 1.1; if (wait && held && !(p.k > 0)) return; if (p.in === 1 && !held && p.k) { p.in = undefined; p.g = 1; (p.tl ??= v3()).copy(p.obj.position).sub(pos).applyAxisAngle(Y, -yaw); (p.tq ??= Q()).setFromAxisAngle(Y, -yaw).multiply(p.obj.quaternion); }
     if (p.in === undefined && (p.g > 0 || rig && mode === 'sit' && !(p.k > 0))) { if (held && !(p.g >= 1)) p.g = Math.min(1, (p.g ?? 0) + dt / a); else if (held) p.k = Math.min(1, p.k + dt / b); else if (p.k > 0) p.k = Math.max(0, p.k - dt * go / b); else p.g = Math.max(0, (p.g ?? 0) - dt * go / a); return; }
@@ -708,7 +732,13 @@ export async function init() {
     p.r ??= v3(); p.rq ??= Q(); if (p.at) { p.r.copy(p.at); p.rq.copy(p.q0); return; } p.lip = n === 'pen' ? .125 : .085; const s = p.grip === 'L' ? 1 : -1, x = p.grip === 'mid' ? 0 : n === 'slip' ? .15 : .2;
     const ry = pin({ at: 'edge', p: [x, -p.lip, .012 + (HALF[n] ?? 0)] }, s, null, p.r); p.rq.setFromAxisAngle(Y, ry); if (n !== 'note' && n !== 'pen') p.rq.multiply(_dq.setFromAxisAngle(X, Math.PI / 2));
   }
-  function bumps() { const L = desk.bumps; L.length = 0; if (props.cup && !props.cup.k) L.push({ x: cupAt.x, z: cupAt.z, r: .05, h: .07 }); if (B.spot) { const m = B.spot('mouse', _w); L.push({ x: m.x, z: m.z, r: .045, h: .03 }); } if (props.phone && !props.phone.k) { const o = props.phone.at; L.push({ x: o.x, z: o.z, r: .05, h: .014 }); } return desk; }
+  function bumps() {
+    const L = desk.bumps; L.length = 0;
+    if (props.cup && !props.cup.k) { _bumpCup.x = cupAt.x; _bumpCup.z = cupAt.z; L.push(_bumpCup); }
+    if (B.spot) { const m = B.spot('mouse', _w); _bumpMouse.x = m.x; _bumpMouse.z = m.z; L.push(_bumpMouse); }
+    if (props.phone && !props.phone.k) { const o = props.phone.at; _bumpPhone.x = o.x; _bumpPhone.z = o.z; L.push(_bumpPhone); }
+    return desk;
+  }
   function carry(dt) {
     let wait = false; if (rig && mode === 'sit' && T.prop) for (const n in props) { const p = props[n]; if (p.at && p.k > 0 && n !== T.prop && n !== T.prop2 && (T.prop2 || T.grip === 'mid' || T.grip === p.side)) wait = p.rush = true; }      // 举牌子、举计划时，那只手里还有手机、茶杯
     for (const n in props) {
@@ -746,21 +776,55 @@ export async function init() {
     } else if (moving?.pts?.length) { both('WALK'); T.prop = null; T.hp = 4; T.cp = 3; if (still) T.lag = 0; }
     if (moving?.pts?.length) { T.hy = T.hr = T.cy = T.cr = 0; T.lag = 0; T.hx = 0; T.shut = 0; T.wristL = T.wristR = 0; T.nod = T.toe = 0; }
   }
+  const footFwd = (f, s, c) => (f.p.x - pos.x) * s + (f.p.z - pos.z) * c;
+  const setQ = (node, src, v0) => {
+    if (!node) return;
+    if (v0) node.quaternion.set(-src.x, src.y, -src.z, src.w);
+    else node.quaternion.copy(src);
+  };
+  const _pose = { L: 'ARM', R: 'ARM' }, _far = { L: 0, R: 0 }, _frame = { K: 1, pose: _pose, props, desk, tap: null, far: _far, gaze: null, sunDir: KEY, winDir: WIN };
   function update(dt, t) {
-    dt = Math.min(dt, .1); keys.l *= Math.exp(-dt * 16); keys.r *= Math.exp(-dt * 16); for (const s of ['L', 'R']) for (let i = 0; i < 4; i++) keys.tap[s][i] += dt; direct(t, dt); handoff(t, dt); homing(dt); if (S.back && t > S.back) { S.back = 0; go('front', { inner: true }); }
+    dt = Math.min(dt, .1); keys.l *= Math.exp(-dt * 16); keys.r *= Math.exp(-dt * 16); for (const s of SIDES) for (let i = 0; i < 4; i++) keys.tap[s][i] += dt; direct(t, dt); handoff(t, dt); homing(dt); if (S.back && t > S.back) { S.back = 0; go('front', { inner: true }); }
     const near = Math.hypot(W.camera.position.x - pos.x, W.camera.position.z - pos.z) < (wasNear ? 2.3 : 2);
     if (near && !wasNear && t - glance > 20) glance = t; wasNear = near;                                                                   // 走近了看你一眼：闲就多看会儿带点笑，忙只瞥一下，手不停
     const free = S.name === 'idle' || S.name === 'quiet'; T.gz = null; if (!G.ph && t - glance < (free ? 3.2 : .85) && !busy() && T.look !== 'player' && (free || T.look !== 'held') && S.name !== 'sleep' && S.name !== 'offline') { T.gz = 'player'; if (free) T.smile = .4; } nodding(t);
     if (mode !== 'sit' || moving?.pts?.length) onTheMove(t); if (mode === 'sit' && moving && !moving.seat) T.prop = null;
-    travel(dt); feet(dt); const l = foot.left, r = foot.right, c = Math.cos(yaw), s = Math.sin(yaw), fw = f => (f.p.x - pos.x) * s + (f.p.z - pos.z) * c, stride = mode === 'stand' && speed > .1 ? fw(l) - fw(r) : 0;
+    travel(dt); feet(dt); const l = foot.left, r = foot.right, c = Math.cos(yaw), s = Math.sin(yaw), stride = mode === 'stand' && speed > .1 ? footFwd(l, s, c) - footFwd(r, s, c) : 0;
     armSwing = damp(armSwing, T.prop ? 0 : .24 * Math.tanh(stride * 2.4), 12, dt); body(t, dt); mood(t, dt); carry(dt);
-    root.position.copy(pos); root.rotation.y = yaw; solid.x = pos.x; solid.z = pos.z; hot.pos.set(pos.x, pos.y + lerp(1.2, .95, K), pos.z); shade.forEach((m, i) => { m.material.opacity = shadeA[i] * (1 - K); m.visible = K < .98; });
+    root.position.copy(pos); root.rotation.y = yaw; solid.x = pos.x; solid.z = pos.z; hot.pos.set(pos.x, pos.y + lerp(1.2, .95, K), pos.z);
+    for (let i = 0; i < shade.length; i++) { const m = shade[i]; m.material.opacity = shadeA[i] * (1 - K); m.visible = K < .98; }
     if (!rig) return stand();
-    const H = rig.H; for (const n of ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head']) H[n].quaternion.copy(q[n]);
-    H.hips.position.set(hipsP.x - R.hips.x, hipsP.y - R.hips.y, hipsP.z - R.hips.z).divideScalar(rig.k).add(rig.hipsLocal);
-    for (const k of ['L', 'R']) { const a = arm[k]; H[a.n + 'UpperArm'].quaternion.copy(a.U); H[a.n + 'LowerArm'].quaternion.copy(a.F); H[a.n + 'Hand'].quaternion.copy(a.H); H[a.n + 'Shoulder'].quaternion.setFromAxisAngle(Z, a.k * deg(.9) * Math.sin(t / 3.6 * TAU) * T.calm * (1 - (a.calm ?? 0))); }
-    for (const n of ['left', 'right']) { const g = q.leg[n]; H[n + 'UpperLeg'].quaternion.copy(g[0]); H[n + 'LowerLeg'].quaternion.copy(g[1]); H[n + 'Foot'].quaternion.copy(g[2]); }
-    root.updateMatrixWorld(true); rig.frame(dt, { K, pose: { L: nameOf(arm.L.now, 'L'), R: nameOf(arm.R.now, 'R') }, props, desk: bumps(), tap: keyed(dt), far: { L: arm.L.go ?? 0, R: arm.R.go ?? 0 }, gaze: eyesOn, sunDir: KEY, winDir: WIN }); root.updateMatrixWorld(true);
+    const H = rig.H, v0 = rig.vrm0;
+    for (const n of SPINE_BONES) setQ(H[n], q[n], v0);
+    if (H.hips) {
+      const sg = v0 ? -1 : 1;
+      H.hips.position.set(sg * (hipsP.x - R.hips.x), hipsP.y - R.hips.y, sg * (hipsP.z - R.hips.z)).divideScalar(rig.k).add(rig.hipsLocal);
+    }
+    for (const k of SIDES) {
+      const a = arm[k];
+      setQ(H[a.n + 'UpperArm'], a.U, v0);
+      setQ(H[a.n + 'LowerArm'], a.F, v0);
+      setQ(H[a.n + 'Hand'], a.H, v0);
+      if (H[a.n + 'Shoulder']) {
+        _dq.setFromAxisAngle(Z, a.k * deg(.9) * Math.sin(t / 3.6 * TAU) * T.calm * (1 - (a.calm ?? 0)));
+        setQ(H[a.n + 'Shoulder'], _dq, v0);
+      }
+    }
+    for (const n of LEGS) {
+      const g = q.leg[n];
+      setQ(H[n + 'UpperLeg'], g[0], v0);
+      setQ(H[n + 'LowerLeg'], g[1], v0);
+      setQ(H[n + 'Foot'], g[2], v0);
+    }
+    _pose.L = nameOf(arm.L.now, 'L');
+    _pose.R = nameOf(arm.R.now, 'R');
+    _far.L = arm.L.go ?? 0;
+    _far.R = arm.R.go ?? 0;
+    _frame.K = K;
+    _frame.desk = bumps();
+    _frame.tap = keyed(dt);
+    _frame.gaze = eyesOn;
+    rig.frame(dt, _frame);
   }
   // 占位人形也跟着同一副骨架坐、站、伸手
   function stand() {
@@ -771,23 +835,145 @@ export async function init() {
   const busy = () => S.keyEnd > 0 || (S.name === 'type' && tailAt >= 0 && W.t - tailAt < .8);
 
   const api = {
-    root, act, go, look, nod, state: 'idle', where: 'desk', failed: false, loaded: false, get seated() { return mode === 'sit' && !(moving && !moving.seat); },
+    root, act, go, look, nod, state: 'idle', where: 'desk', failed: false, loaded: false, avatarId: initialAvatarId, get seated() { return mode === 'sit' && !(moving && !moving.seat); },
     face(ry) { homeRy = ry; }, talk(on) { mouthOn = !!on; }, get busy() { return busy(); }, get moving() { return !!moving; },
-    headTop: (o = v3()) => world(_x.set(-.002, .158 * TALL, .01).applyQuaternion(q.headW).add(headP), o),
+    headTop: (o = v3()) => world(_x.set(-.002, rig?.headOffset ?? .158 * TALL, .01).applyQuaternion(q.headW).add(headP), o),
     hand: (side = 'right', o = v3()) => world(arm[side[0] === 'l' ? 'L' : 'R'].palm, o),
-    update, acts: Object.keys(ACTS),
+    update, acts: Object.keys(ACTS), setAvatar,
     // 没读到模型时跟你说的话。窗口里什么都在旁边，多半是没解压全；打成一个文件的草图，读模型用的库要联网取，多半是网的事
     lost: () => ({ title: zh`她的模型没读到`, text: location.protocol === 'file:' ? zh`先用替身站着，动作照样能看。多半是网没连上，看看网络，再按 F5` : zh`先用替身站着，动作照样能看。按 F5 再试；还不行，先关掉这个窗口，把压缩包重新解压一遍`, level: 'fail', safe: true }),
   };
   { const c = dir(orbit, sR.x); putChair(hub.x + c.x, hub.z + c.z, yaw); hang(); prev.copy(pos); for (const n in foot) { restFoot(n, pos.x, pos.z, yaw, foot[n].p); foot[n].y = yaw; } headP.set(0, 1.1, 0); update(0.001, W.t); for (let i = 0; i < 40; i++) update(.05, W.t); }      // 开门时她已经坐稳了
 
+  const MAX_RIG_CACHE = 3;
+  const rigCache = new Map();
+  let swapSeq = 0, swapAbort = null, anyLoaded = false;
+  function disposeRig(r) {
+    if (!r) return;
+    r.detach?.();
+    if (typeof r.dispose === 'function') {
+      r.dispose();
+    } else if (r.vrm?.scene) {
+      import('@pixiv/three-vrm').then(({ VRMUtils }) => VRMUtils.deepDispose(r.vrm.scene)).catch(() => {});
+    }
+  }
+  function cacheRig(id, r) {
+    if (rigCache.has(id)) rigCache.delete(id);
+    rigCache.set(id, r);
+    while (rigCache.size > MAX_RIG_CACHE) {
+      const oldestId = rigCache.keys().next().value;
+      const oldest = rigCache.get(oldestId);
+      if (oldest === rig) {
+        rigCache.delete(oldestId);
+        rigCache.set(oldestId, oldest);
+        break;
+      }
+      rigCache.delete(oldestId);
+      disposeRig(oldest);
+    }
+  }
+  function applyRig(id, r) {
+    if (rig === r) return;
+    rig?.vrm?.scene?.removeFromParent?.();
+    rig?.detach?.();
+    for (const n in REST) R[n].copy(r.at[n] ?? _x.set(...REST[n]).multiplyScalar(TALL));
+    HZ = SIT.back - R.hips.z;
+    FZ = .3035 - HZ;
+    rig = r;
+    if (rigCache.has(id)) { rigCache.delete(id); rigCache.set(id, r); }
+    r.attach?.();
+    root.add(r.vrm.scene);
+    ghost.g.visible = false;
+    anyLoaded = true;
+    api.loaded = true;
+    api.failed = false;
+    api.vrm = r.vrm;
+    api.avatarId = id;
+    r.settle();
+    for (let i = 0; i < 8; i++) update(.05, W.t);
+    r.settle();
+    update(.001, W.t);
+    W.mods.stage?.shadows?.();
+  }
+  async function setAvatar(id) {
+    const seq = ++swapSeq;
+    swapAbort?.abort();
+    const ac = swapAbort = new AbortController();
+    const entry = resolveAvatarEntry(W.avatars, id);
+    const wantId = entry.id;
+    if (W.q.get('hero') === '0') return false;
+    if (api.avatarId === wantId && rigCache.has(wantId) && rig === rigCache.get(wantId)) return true;
+    let r = rigCache.get(wantId);
+    if (r) {
+      rigCache.delete(wantId);
+      rigCache.set(wantId, r);
+    } else {
+      let buf;
+      if (early && early.id === wantId && !rigCache.size && !earlyFailed && !anyLoaded) {
+        try {
+          buf = await early.p;
+        } catch {
+          earlyFailed = true;
+          if (seq !== swapSeq || ac.signal.aborted) return false;
+          buf = await fetchHer(wantId, ac.signal);
+        }
+      } else {
+        buf = await fetchHer(wantId, ac.signal);
+      }
+      if (seq !== swapSeq || ac.signal.aborted) return false;
+      r = await buildHer(buf, Object.keys(REST), TALL, { signal: ac.signal, shouldAbort: () => seq !== swapSeq });
+      if (seq !== swapSeq || ac.signal.aborted || !r) {
+        if (r) disposeRig(r);
+        return false;
+      }
+      if (wantId === 'claude-chan') document.getElementById('her')?.remove();
+      cacheRig(wantId, r);
+    }
+    const wasLoaded = anyLoaded;
+    applyRig(wantId, r);
+    if (!wasLoaded) bus.emit('hero:load', 1);
+    return true;
+  }
+  bus.on('avatar:select', id => {
+    if (!id) return;
+    setAvatar(id).catch(e => {
+      if (e?.name === 'AbortError') return;
+      console.error(e);
+      W.mods.ui?.toast?.({ title: zh`形象切换失败`, text: String(e?.message ?? e), level: 'fail', safe: true });
+    });
+  });
+
   // ---- 模型：等一会儿，多半就到了。机器慢的话先让占位坐着，到了再换 ----
-  if (W.q.get('hero') === '0') return api;
+  if (!early) return api;
+  const say = p => { if (!anyLoaded) bus.emit('hero:load', clamp(p)); };
   const job = (async () => {
-    const say = p => bus.emit('hero:load', clamp(p)); say(.3); const buf = await early; say(.5);
-    const r = await buildHer(buf, Object.keys(REST), TALL); for (const n in r.at) R[n].copy(r.at[n]); HZ = SIT.back - R.hips.z; FZ = .3035 - HZ;      // 她的髋在哪，要等读进来才知道
-    rig = r; root.add(r.vrm.scene); ghost.g.visible = false; api.loaded = true; api.vrm = r.vrm; for (let i = W.ready ? 39 : 0; i < 40; i++) update(.05, W.t); r.settle(); update(.001, W.t); say(1);
-  })().catch(e => { console.error(e); api.failed = true; bus.emit('hero:load', 1); bus.emit('hero:fail', String(e?.message ?? e)); });
+    say(.3);
+    const buf = await early.p;
+    say(.5);
+    if (swapSeq !== 0) {
+      if (!anyLoaded) say(1);
+      return;
+    }
+    const r = await buildHer(buf, Object.keys(REST), TALL, { shouldAbort: () => swapSeq !== 0 });
+    if (swapSeq !== 0 || !r) {
+      if (r) disposeRig(r);
+      if (!anyLoaded) say(1);
+      return;
+    }
+    if (early.id === 'claude-chan') document.getElementById('her')?.remove();
+    const wasLoaded = anyLoaded;
+    cacheRig(early.id, r);
+    if (swapSeq === 0 && (W.activeAvatarId?.() ?? early.id) === early.id) applyRig(early.id, r);
+    if (!wasLoaded) say(1);
+  })().catch(e => {
+    console.error(e);
+    earlyFailed = true;
+    if (!anyLoaded) {
+      api.failed = true;
+      bus.emit('hero:load', 1);
+      bus.emit('hero:fail', String(e?.message ?? e));
+    }
+  });
   await Promise.race([job, new Promise(r => setTimeout(r, 1500))]);
   return api;
 }

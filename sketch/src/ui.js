@@ -5,11 +5,14 @@ import { W, bus, tween, ease, clamp, lasted, fewer } from 'cw/core.js';
 import { drawPlan } from 'cw/plan.js';
 import * as Cl from 'cw/client.js';
 import { zh, EN, LANG, chars } from 'cw/lang.js';
+import { resolveAvatarEntry } from 'cw/avatars.js';
 import { createPhone } from 'cw/phone.js';
 import { createTerminalSidebar } from 'cw/terminal.js';
+import { createMinigames } from 'cw/minigames.js';
 
 const GUARD = 0.6, ARM = 1.5, CPS = chars(40);          // 出现后多久才收按键；选中后多久才交出去；每秒几个字
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safeHex = (c, fb = '#FC8416') => (typeof c === 'string' && /^#[0-9a-f]{3,8}$/i.test(c.trim()) ? c.trim() : fb);
 const pv = s => `<span class="pv">${esc(s)}</span>`;            // 隐私遮挡时会变成实心块的字
 // 打字的框：别让浏览器拿去查拼写、猜下文（Edge 会把字发给微软），打了一半的也别替你存着
 const MINE = 'autocomplete="off" spellcheck="false" writingsuggestions="false"';
@@ -160,6 +163,8 @@ export async function init() {
   const nDlg = put('dlg pl', 'section'), nOpts = put('opts'), nStem = put('stem'), nTray = put('tray pl', 'section'), nGoods = put('goods pl', 'section'), nRep = put('rep pl', 'section'), nPaper = put('paper', 'section'), nOv = put('ov', 'section'), nBk = put('bk pl', 'section'), nMap = put('map'), nPk = put('pk pl'), nGo1 = put('go1 pl'), nPop = put('pop'), nMenu = put('mn', 'section'), nDev = put('dev');
   const phone = createPhone({ root, esc, pv, stateOf, chip, ico, toast, lang: LANG });
   const terminal = createTerminalSidebar({ root, esc, lang: LANG });
+  const minigames = createMinigames({ root, esc, ico, toast, lang: LANG, agentName: () => W.agentName?.() || 'Antigravity' });
+  bus.on('minigame:open', () => modes());
   bus.on('toast:err', msg => toast({ title: String(msg || 'Error'), safe: true, level: 'fail' }));
   show(nTos, true); nTos.setAttribute('role', 'status');
   for (const [n, l] of [[nDlg, zh`提问`], [nGoods, zh`输出内容清单`], [nTray, zh`台上的输出内容`], [nRep, zh`跟 ${W.agentName()} 说`], [nPaper, zh`全文`], [nOv, zh`总览`], [nBk, zh`你回来了`], [nMenu, zh`菜单`]]) { n.setAttribute('role', 'dialog'); n.setAttribute('aria-label', l); }
@@ -168,7 +173,7 @@ export async function init() {
   function fit() {
     const w = innerWidth, h = innerHeight, was = size; size = w < 720 || h < 405 ? 's' : w < 1200 || h < 660 ? 'm' : 'l';
     unit = clamp(Math.min(w / 2560, h / 1440), size === 's' ? 0.58 : 0.62, 1.6); for (const n of [root, document.documentElement]) for (const k of ['--u', '--u1']) n.style.setProperty(k, unit.toFixed(4) + 'px'); for (const k of 'sml') root.classList.toggle(k, k === size);
-    popBox = null; if (cur) seat(); if (goods.on) goods.list === (size === 's') || (goods.list && goods.files.length > SLOT) ? goods.list || drawCard() : setList(size === 's'); if (menu.on) drawMenu(); if (rep.on) { grow(); if (was !== size) startAt(); repEnd(); } if (map.on) map.at = -1;
+    popBox = null; if (cur) seat(); if (goods.on) goods.list === (size === 's') || (goods.list && goods.files.length > SLOT) ? goods.list || drawCard() : setList(size === 's'); if (menu.on) drawMenu({ redrawCanvases: true }); if (rep.on) { grow(); if (was !== size) { startAt(); watchLogScroll(rep.log, repBody()); } repEnd(); } if (map.on) map.at = -1;
   }
   // ---- 给她让位：对话框和选项牌不盖她的脸，选项和预览也不盖她的上身 ----
   const boxOf = n => ({ x0: n.offsetLeft, y0: n.offsetTop, x1: n.offsetLeft + n.offsetWidth, y1: n.offsetTop + n.offsetHeight }), lap = (a, b) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));      // 用排版的位置，不受进场动画影响
@@ -203,7 +208,7 @@ export async function init() {
   // 通知被选项、预览或对话框压住：先收着，答完再出来，时间不白走
   let under = false; const cover = () => { const t = nTos.getBoundingClientRect(), on = n => !n.classList.contains('off') && lap({ x0: t.left, y0: t.top, x1: t.right, y1: t.bottom + 6 }, boxOf(n)) > 0; under = !!cur && toasts.length > 0 && (size !== 'l' || [nOpts, nPre, nDlg].some(on)); nTos.style.visibility = under ? 'hidden' : ''; };
   // 有界面开着：人不走，别的牌子让路
-  const busy = () => !!cur || goods.on || paper.on || rep.on || menu.on;
+  const busy = () => !!cur || goods.on || paper.on || rep.on || menu.on || minigames.isOpen;
   function modes() {
     const is = { talk: cur, pick: cur, chat: rep.on && rep.ink, sheet: rep.on || (goods.on && goods.list), desk: goods.on && !goods.list, read: paper.on, menu: menu.on }; for (const k in is) root.classList.toggle(k, !!is[k]); ring();
     const v = busy(); if (v) for (const t of [...toasts]) if (t.tip) drop(t, true);      // 教你怎么走路的那两条，界面一开就用不上了，别压在她脸上
@@ -216,7 +221,7 @@ export async function init() {
   const wants = () => busy() || bk.on || ov.on || phone.isOpen || terminal.isOpen || devOpen || !!W.overlay || !!inBox();
   // 点了界面外面的画面：收起来接着走。提问也一样，选过的都留着，回来接着答；看台上的输出内容时，点哪件就是哪件
   bus.on('ui:back', e => {
-    if (W.tape && (rep.on || cur) && !menu.on && !paper.on) W.tape.tap(); else if (menu.on) setMenu(false); else if (paper.on) shutPaper(); else if (rep.on) { if (W.ut - rep.at >= GUARD) shutRep(); } else if (cur) { if (!cur.A.shut && W.ut - cur.A.at >= GUARD) putOff(); }
+    if (W.tape && (rep.on || cur) && !menu.on && !paper.on) W.tape.tap(); else if (menu.on) setMenu(false); else if (minigames.isOpen) minigames.close(); else if (paper.on) shutPaper(); else if (rep.on) { if (W.ut - rep.at >= GUARD) shutRep(); } else if (cur) { if (!cur.A.shut && W.ut - cur.A.at >= GUARD) putOff(); }
     else if (goods.on) { const i = goods.list ? -1 : onTable(e); i < 0 ? leaveGoods() : choose(i); } else if (ov.on) setOver(false); else if (devOpen) dev({ open: false });
   });
   bus.on('play', () => { if (devOpen) dev({ open: false }); }); bus.on('mouse', v => root.classList.toggle('fp', v));
@@ -233,8 +238,9 @@ export async function init() {
     Object.assign(D.ses, o); const s = D.ses, has = s.ctx != null, near = has && s.tidyAt > 0 && s.ctx >= s.tidyAt - 0.1, st = s.status ?? '';
     const halt = Object.keys(HALT).find(k => HALT[k].some(w => st.startsWith(w))) ?? '', now = halt ? st : s.todo || st;   // 停住的时候先说为什么停。只认开头，文件名里有"停"字也不会认错
     const n = +s.goods || 0, claim = (n > 0 || s.news) && !halt;
-    const fl = W.sessionFloor ?? 2, pTag = W.sessionProviderLabel || '';
-    fill(nSes, `<div class="a pl"><i class="bg"></i>${priv ? `<span class="veil" role="img" aria-label="${zh`隐私遮挡开着`}">${ico('veil')}</span>` : ''}<span class="flb" style="background:${esc(W.sessionAccent || '#FC8416')}">${fl}. OG${pTag ? ` · ${esc(pTag)}` : ''}</span><span class="t">${pv(s.title || zh`还没有会话`)}</span>
+    const fl = W.sessionFloor ?? 2, flName = W.floorName?.(fl) ?? '', pTag = W.sessionProviderLabel || '';
+    const flText = `${fl}. OG${flName ? ` · ${esc(flName)}` : pTag ? ` · ${esc(pTag)}` : ''}`;
+    fill(nSes, `<div class="a pl"><i class="bg"></i>${priv ? `<span class="veil" role="img" aria-label="${zh`隐私遮挡开着`}">${ico('veil')}</span>` : ''}<span class="flb" style="background:${safeHex(W.sessionAccent)}">${flText}</span><span class="t">${pv(s.title || zh`还没有会话`)}</span>
       <span class="ctx" role="img" aria-label="${has ? zh`上下文约 ${pct(s.ctx)}%` : zh`上下文还没读到`}">${pile(s.ctx, s.tidyAt || null)}<span><span class="n">${has ? `<small>${zh`约`}</small>${pct(s.ctx)}<small>%</small>` : '—'}</span>${near ? `<div class="s">${zh`快要压缩了`}</div>` : ''}</span></span></div>
       ${now ? `<div class="b pl ${halt}"><i class="bg"></i>${chip(halt || 'busy')}<span class="w">${halt ? esc(now) : pv(now)}</span>${s.total ? `<span class="c">${s.n ?? 0}<small> / ${s.total}</small></span>` : ''}</div>` : ''}
       ${claim ? `<button type="button" class="b pl gd${n ? '' : ' nw'}"><i class="bg"></i>${chip('new')}<span class="w">${!n ? zh`已完成，过去看总结` : s.old ? zh`输出内容新增 ${n} 个` : zh`输出内容 ${n} 个`}</span><span class="kbd">${n ? 'C' : 'R'}</span></button>` : ''}
@@ -307,15 +313,17 @@ export async function init() {
 
   // ---- 字幕：边干边说。积压超过两句就跳到最新 ----
   const lines = []; let line = null;
+  function clearSubNode() { if (nSub.lastChild) typers.delete(nSub.lastChild); }
   function sub(text, keep) {                                    // keep：她做完那一句，多停一会儿
-    if (!text) { lines.length = 0; line = null; show(nSub, false); return; }
+    if (!text) { lines.length = 0; line = null; clearSubNode(); show(nSub, false); return; }
     const t = plain(aloud(text).replace(/```[\s\S]*?(```|$)/g, m => zh` 代码 ${Math.max(1, m.split('\n').length - 2)} 行 `)).trim(); if (!t) return;
     lines.push({ t, keep }); if (lines.length > 2) lines.splice(0, lines.length - 1);
   }
   function runSub() {
-    if (cur || goods.on || rep.on) { lines.length = 0; line = null; if (!nSub.classList.contains('off')) show(nSub, false); return; }
+    if (cur || goods.on || rep.on) { lines.length = 0; line = null; clearSubNode(); if (!nSub.classList.contains('off')) show(nSub, false); return; }
     if (line && W.t < line.end) return;
-    if (!lines.length) { if (line) { line = null; show(nSub, false); } return; }
+    if (!lines.length) { if (line) { line = null; clearSubNode(); show(nSub, false); } return; }
+    clearSubNode();
     const { t, keep } = lines.shift(); nSub.innerHTML = `<b>${esc(W.agentName())}</b><span class="tx"></span>`; show(nSub, true);
     const ty = typing(nSub.lastChild, t); line = { end: W.t + ty.total + clamp(t.length / chars(8), keep ? 4.5 : 1.2, 6) };      // 做完那句字少，也得停够，你在别处忙着才看得到
   }
@@ -360,8 +368,8 @@ export async function init() {
     if (armed && !armed.btn.isConnected) { const b = nFt.querySelector('.hot'); if (b) { armed.btn = b; armed.f = b.querySelector('.fill'); b.classList.add('arm'); } }   // 这一行重画过，把正在填的按钮接回来
   }
 
-  // 你过来答题、说话、看总结：盖在上面的菜单、总览、长纸、输出内容先让开
-  function makeWay() { if (menu.on) setMenu(false); if (paper.on) shutPaper(true); if (ov.on) setOver(false); if (rep.on) shutRep(); if (goods.on) shutGoods({ closed: true }); }
+  // 你过来答题、说话、看总结：盖在上面的菜单、总览、长纸、输出内容、小游戏先让开
+  function makeWay() { if (menu.on) setMenu(false); if (minigames.isOpen) minigames.close(); if (paper.on) shutPaper(true); if (ov.on) setOver(false); if (rep.on) shutRep(); if (goods.on) shutGoods({ closed: true }); }
 
   // ---- 提问 ----
   const labels = (A, i) => A.qs[i].options.filter((_, k) => A.sel[i].has(k)).map(x => x.label);
@@ -572,6 +580,14 @@ export async function init() {
   const mine = t => (/^>/m.test(t) ? t.split(/((?:^>[^\n]*(?:\n|$))+)/m).map((s, i) => (i % 2 ? `<span class="qt">${esc(s.replace(/^> ?/gm, '').trim())}</span>` : esc(s.trim()))).join('') : esc(t));
   // 一段一段对着改：没变的那几段不动，你正选着的字、正看着的地方都不会跳。本来就停在最底下的，跟着往下走
   const nearEnd = u => u.scrollHeight - u.clientHeight - u.scrollTop < 24 * unit;
+  const watchLogScroll = (v, box) => {
+    if (!v || !box) return;
+    if (!(v.eye instanceof WeakSet)) v.eye = new WeakSet();
+    if (!v.eye.has(box)) {
+      v.eye.add(box);
+      box.addEventListener('scroll', () => { if (v.roll() === box) v.low = nearEnd(box); });
+    }
+  };
   function drawLog(v, why) {
     const h = v.rows[0], was = v.head; v.head = h; if (h && was && h.n === was.n && (h.who !== was.who || h.text !== was.text)) v.open.clear();      // 重摆以后，头几条要是没了，编号就对不上了：展开的都收起来
     const u = v.u, box = v.roll(), low = why === 'open' || (why !== 'fold' && !v.stay && nearEnd(box)), out = [], now = W.mods.director?.atHand?.(), all = Cl.blocks(v.rows, now ?? []), last = v.rows.findLast(r => r.who === 'you')?.n ?? 0, idle = W.mods.director?.S.model === 'idle'; v.stale = false;
@@ -600,7 +616,7 @@ export async function init() {
       if (u.children[i] !== x) u.insertBefore(x, u.children[i] ?? null);      // 先后换了：挪过去，不另画一份
     });
     if (!u.firstChild) u.append(el('p', 'nil', zh`这里会记下你们说过的话，和她做过的每一步`));
-    if (low && !eyeing()) box.scrollTop = box.scrollHeight; v.low = low; if (!v.eye) { v.eye = true; box.addEventListener('scroll', () => { v.low = nearEnd(box); }); }      // 话里的图晚一步才读出来，会把下面撑长：正停在最底下的（low），还得在最底下；从总结开头看起、你还没动过手的（mine），还从开头看起
+    if (low && !eyeing()) box.scrollTop = box.scrollHeight; v.low = low; watchLogScroll(v, box);      // 话里的图晚一步才读出来，会把下面撑长：正停在最底下的（low），还得在最底下；从总结开头看起、你还没动过手的（mine），还从开头看起
   }
   // 记录里点得动的：折起来的那一行、图、代码块的"复制"。展开时点的那一行留在原地，下面的往下推：浏览器默认会反过来，把展开的顶到上面看不见的地方
   function logClick(v, b, e) {
@@ -762,7 +778,7 @@ export async function init() {
   async function talk(o = {}) {
     makeWay(); while (cur) await cur.done; if (devOpen) dev({ open: false }); const files = o.files ?? [];
     Object.assign(rep, { on: true, at: W.ut, o, files, two: [], nk: null, end: false, ink: false, text: o.text ?? '' }); nRep.className = `rep pl${o.sum ? ' sum' : ''}`;
-    nRep.innerHTML = `<i class="bg"></i><div class="who pl"><i class="bg"></i><span>${o.sum || W.watch?.deaf ? esc(W.agentName()) : zh`跟 ${W.agentName()} 说`}</span></div><div class="two"><div class="md log" tabindex="0"></div></div>
+    nRep.innerHTML = `<i class="bg"></i><div class="who pl"><i class="bg"></i><span>${o.sum || W.watch?.deaf ? esc(W.agentName()) : zh`跟 ${esc(W.agentName())} 说`}</span></div><div class="two"><div class="md log" tabindex="0"></div></div>
       <div class="nx"></div><div class="ink"></div><div class="ft"></div>`;
     repSide();
     // 小窗口里换成外面那层滚，两层都听着
@@ -780,7 +796,7 @@ export async function init() {
   function startAt() { const u = repBody(), l = [...rep.log.u.children], i = rep.o.sum ? l.findIndex(n => n.k_ === rep.o.from) : -1, a = l[i - 1]?.className === 'op' ? l[i - 1] : l[i]; u.scrollTop = a ? a.offsetTop - u.offsetTop : u.scrollHeight; repEnd(); }
   // 开始打字：框从窗口底下长出来，上面照样能翻。more：点了"下一步"，先填进框里；已经写了别的就另起一行，不冲掉
   function ink(more) {
-    if (W.watch?.deaf) return rep.log.u.focus({ preventScroll: true }); const u = repBody(), low = nearEnd(u), first = !rep.ink; if (first) { rep.ink = true; nRep.querySelector('.ink').innerHTML = `<textarea class="pv" ${MINE} rows="2" maxlength="20000" aria-label="${zh`跟 ${W.agentName()} 说`}"></textarea>`; inkBox().value = rep.text; inkBox().oninput = grow; modes(); repFoot(); }
+    if (W.watch?.deaf) return rep.log.u.focus({ preventScroll: true }); const u = repBody(), low = nearEnd(u), first = !rep.ink; if (first) { rep.ink = true; nRep.querySelector('.ink').innerHTML = `<textarea class="pv" ${MINE} rows="2" maxlength="20000" aria-label="${zh`跟 ${esc(W.agentName())} 说`}"></textarea>`; inkBox().value = rep.text; inkBox().oninput = grow; modes(); repFoot(); }
     const ta = inkBox(), had = ta.value.trim(); if (more) { ta.value = !had || had === rep.fill || rep.two.includes(had) ? more : `${ta.value.trimEnd()}\n${more}`; rep.fill = more; } grow(); if (low) u.scrollTop = u.scrollHeight;
     if (first) fillBox(ta, ta.value); else { ta.focus({ preventScroll: true }); ta.setSelectionRange(ta.value.length, ta.value.length); } ta.scrollTop = ta.scrollHeight;
   }
@@ -887,7 +903,7 @@ export async function init() {
     const least = big ? 6 : 4, full = D.sessions.reduce((h, x) => h + ([...String(x.title)].reduce((n, c) => n + (c > 'ÿ' ? 1 : 0.55), 0) > (EN ? 10 : 13) - (x.parent ? 1.5 : 0) ? 91 : 59), 0), wide = full <= free, nSes1 = size === 's' ? least : wide ? all : clamp(Math.floor((free - (all * 60 > free ? 49 : 0)) / 60), least, Math.max(least, all));
     const above = size !== 's' && wide ? Math.max(59, full) : clamp(all, 1, nSes1) * 60 + (all > nSes1 ? 49 : 0), nTodo = size === 's' ? 6 : Math.max(4, Math.floor((room - 196 - above) / 55)), nFile = big && !D.parts.length ? Math.max(2, Math.floor((room - 604 - (vow() ? 29 : 0)) / 55)) : 2;
     const show1 = ov.open.get('#ses') ? D.sessions : fewer(D.sessions, nSes1, x => x.here || x.state === 'wait');
-    const kidOf = x => !!x?.parent && show1.some(p => p.id === x.parent), ses = (x, k) => { const i = D.sessions.indexOf(x), kid = kidOf(x), tip = [x.here && zh`当前`].filter(Boolean).join(' · '); return `<button type="button" class="rw ${x.here ? 'now' : ''} ${kid ? (kidOf(show1[k + 1]) ? 'kid mid' : 'kid') : ''} ${x.off ? 'asleep' : ''} ${wide || size === 's' || ov.open.get('#ses') ? '' : 'one'}" data-ses="${esc(x.id)}"${x.here ? ' aria-current="true"' : ''}>${chip(x.state)}<span class="w">${pv(x.title)}${tip ? `<small>${tip}</small>` : ''}</span><span class="r">${x.say ?? SES[stateOf(x.state)]}</span><span class="kbd${x.here || x.off || i > 8 ? ' no' : ''}">${i + 1}</span></button>`; };
+    const kidOf = x => !!x?.parent && show1.some(p => p.id === x.parent), ses = (x, k) => { const i = D.sessions.indexOf(x), kid = kidOf(x), tip = [x.here && zh`当前`].filter(Boolean).join(' · '); return `<button type="button" class="rw ${x.here ? 'now' : ''} ${kid ? (kidOf(show1[k + 1]) ? 'kid mid' : 'kid') : ''} ${x.off ? 'asleep' : ''} ${wide || size === 's' || ov.open.get('#ses') ? '' : 'one'}" data-ses="${esc(x.id)}"${x.here ? ' aria-current="true"' : ''}>${chip(x.state)}<span class="w">${pv(x.title)}${tip ? `<small>${tip}</small>` : ''}</span><span class="r">${esc(x.say ?? SES[stateOf(x.state)])}</span><span class="kbd${x.here || x.off || i > 8 ? ' no' : ''}">${i + 1}</span></button>`; };
     const left = sec(zh.of('标题')`会话`, D.sessions.length > 1 ? `<small>${zh`点一行就过去`}</small>` : '', (l => l.map(ses).join('') + (D.sessions.length > nSes1 ? `<button type="button" class="rw all" data-fold="#ses" aria-expanded="${l.length > nSes1}"><span class="w">${l.length > nSes1 ? zh.of('单子')`收起` : zh`看全部 ${D.sessions.length} 个`}</span></button>` : ''))(show1), zh`只有这一个会话`)
       + sec(zh`待办`, D.todos.length ? `${D.prior ? `<small>${zh`你插话之前定的`}</small> ` : ''}${nd}<small> / ${D.todos.length}</small>` : '', todo8(D.todos, nTodo).map(t => { const k = stateOf(t.status); return row(k, t.text, '', '', atIt(t) ? 'now' : k === 'done' ? 'past' : ''); }).join('') + (D.todos.length > nTodo ? `<button type="button" class="rw all" data-todo="1"><span class="w">${zh`看全部 ${D.todos.length} 条`}</span><span class="kbd">T</span></button>` : ''), zh`没有待办`);
     const has = s.ctx != null, okM = f?.left != null && m.state !== 'unknown';
@@ -912,7 +928,7 @@ export async function init() {
 
   // ---- 右下提示：没人指定时，看镜头模块说身边有什么 ----
   let asked = null, shown = null;
-  const hint = t => { asked = t || null; }, TIP = { board: zh`看全部待办`, vend: zh`看看贩卖机`, goods: zh`看看输出内容`, stack: zh`看看纸堆`, sessions: zh`换到别的会话`, lift: zh`坐电梯换会话`, hero: zh`和她说话`, deskphone: zh`查看手机通知` };
+  const hint = t => { asked = t || null; }, TIP = { board: zh`看全部待办`, vend: zh`使用贩卖机`, pantry: zh`打开茶水间`, printer: zh`使用打印机`, goods: zh`看看输出内容`, stack: zh`看看纸堆`, sessions: zh`换到别的会话`, lift: zh`坐电梯换会话`, hero: zh`和她说话`, deskphone: zh`查看手机通知` };
   function runHint() {
     const near = W.near, t = asked ?? (near ? TIP[near.id] ?? zh.of('提示')`${near.verb ?? zh`看看`}${near.name ?? ''}` : null); if (t === shown) return; shown = t;
     show(nHn, !!t); if (!t) return; const m = /^按?\s*([A-Z]|Tab|Enter|Esc|Space|空格)\s+(.*)$/.exec(t), key = m?.[1] ?? 'E';
@@ -941,28 +957,115 @@ export async function init() {
   function hop(id) { const L = W.layouts?.[id]; if (!L) return; if (hot4(L)) return setMenu(false); W.swapLayout?.(id, here()); }
   // 换语言也要重开这一页，布景不变。记不下来的话（浏览器不让存），这一次写在网址里
   function speak(v) { if (v === LANG) return; let lang = null; try { localStorage.setItem('cw-lang', v); } catch { lang = v; } W.swapLayout?.(W.layout.id, { ...here(), lang }); }
-  const plan = (c, L, o) => { const r = c.getBoundingClientRect(); if (r.width > 8) drawPlan(c, L, { w: r.width, h: r.height, ...o }); }, menu = { on: false, page: 'look' };
+  const plan = (c, L, o) => { const r = c.getBoundingClientRect(); if (r.width > 8) drawPlan(c, L, { w: r.width, h: r.height, ...o }); }, menu = { on: false, page: 'look', avatarScope: 'floor', nameScope: 'floor' };
   function setMenu(v, page) {
     if (v === menu.on || (v && (busy() || bk.on || W.overlay))) return; const link = W.watch?.link; menu.on = v; if (v) { menu.page = page ?? (link?.need ? 'link' : 'look'); if (ov.on) setOver(false); if (devOpen) dev({ open: false }); } show(nMenu, v); modes(); if (v) { drawMenu(); link?.look(); } else { link?.shut(); if (W.mods.player?.mode === 'walk') W.mods.mouse?.go?.(); }
   }
   const lookPage = () => `<div class="cs">${lays.map((L, i) => `<button type="button" class="cd${hot4(L) ? ' now' : ''}" data-l="${esc(L.id)}"${hot4(L) ? ' aria-current="true"' : ''}><canvas aria-hidden="true"></canvas><span class="nm"><b>${esc(L.name)}</b>${hot4(L) ? `<em>${zh`当前`}</em>` : `<span class="kbd">${i + 1}</span>`}</span><span class="tx">${esc(L.line)}</span></button>`).join('')}</div>`;
   // 设置：画质归这里，别的几行和"草图控制"用同一份（demo.js 里标了 menu 的）
-  const setRows = () => [{ title: zh`语言`, buttons: [['Deutsch', 'de'], ['English', 'en'], ['中文', 'zh']].map(([label, v]) => ({ label, active: v === LANG, act: () => speak(v) })) }, { title: zh`画质`, note: zh`省电：影子和边缘粗一点，电脑轻松些`, buttons: [[zh`精细`, false], [zh`省电`, true]].map(([label, v]) => ({ label, active: v === !!W.low, act: () => { W.setLow?.(v); drawMenu(); } })) }, ...groups.filter(g => g.menu)];
-  const nameRow = () => `<div class="qy"><b>${zh`智能体名称`}</b>${btn('name-auto', zh`自动（模型）`, '', '', `aria-pressed="${!W.customAgentName}"`)}<input type="text" class="name-in" maxlength="40" value="${esc(W.customAgentName)}" placeholder="${esc(W.sessionModel || 'Antigravity')}" aria-label="${zh`智能体名称`}">${btn('name-save', zh`应用`, '')}<span>${zh`默认使用当前模型名称：${W.sessionModel || 'Antigravity'}`}</span></div>`;
-  const setPage = () => `${setRows().map((g, i) => `<div class="qy"><b>${esc(g.title)}</b>${g.buttons.map((b, k) => btn('set', esc(b.label), '', '', `data-g="${i}" data-k="${k}" aria-pressed="${!!b.active}"`)).join('')}${g.note ? `<span>${esc(g.note)}</span>` : ''}</div>`).join('')}${nameRow()}<div class="ky"><b>${zh`按键`}</b><p>${esc(keysNow().replace(/ · ` .*$/, ''))}</p></div><div class="ky"><b>${zh`版本`}</b><p>${esc(document.documentElement.dataset.version ?? '')} · ${zh`非官方同人作品，和 Anthropic 没有关系`}</p></div>`;
+  const coreRows = () => [
+    { title: zh`语言`, buttons: [['Deutsch', 'de'], ['English', 'en'], ['中文', 'zh']].map(([label, v]) => ({ label, active: v === LANG, act: () => speak(v) })) },
+    { title: zh`画质`, note: zh`省电：影子和边缘粗一点，电脑轻松些`, buttons: [[zh`精细`, false], [zh`省电`, true]].map(([label, v]) => ({ label, active: v === !!W.low, act: () => { W.setLow?.(v); drawMenu(); } })) },
+  ];
+  const extraRows = () => groups.filter(g => g.menu);
+  const setRows = () => [...coreRows(), ...extraRows()];
+  const rowHtml = (g, i) => `<div class="qy"><b>${esc(g.title)}</b>${g.buttons.map((b, k) => btn('set', esc(b.label), '', '', `data-g="${i}" data-k="${k}" aria-pressed="${!!b.active}"`)).join('')}${g.note ? `<span>${esc(g.note)}</span>` : ''}</div>`;
+  const nameRow = () => {
+    const f = W.sessionFloor ?? 2, floorName = W.floorAgentName?.(f) ?? '', isFloor = menu.nameScope === 'floor';
+    const curVal = isFloor ? floorName : W.customAgentName;
+    const ph = isFloor ? (W.customAgentName || W.sessionModel || 'Antigravity') : (W.sessionModel || 'Antigravity');
+    const modeLabel = floorName ? zh`仅此楼层` : W.customAgentName ? zh`全局指定` : zh`自动（模型）`;
+    const scopeBtns = `${btn('name-scope', esc(zh`仅 ${f} 楼`), '', 'sc', `data-v="floor" aria-pressed="${isFloor}"`)}${btn('name-scope', zh`所有楼层`, '', 'sc', `data-v="global" aria-pressed="${!isFloor}"`)}`;
+    return `<div class="qy"><b>${zh`智能体名称`}</b>${scopeBtns}<i class="br"></i>${btn('name-auto', isFloor ? zh`默认 / 自动` : zh`自动（模型）`, '', '', `aria-pressed="${isFloor ? !floorName : !W.customAgentName}"`)}<input type="text" class="name-in" maxlength="40" value="${esc(curVal)}" placeholder="${esc(ph)}" aria-label="${zh`智能体名称`}">${btn('name-save', zh`应用`, '')}<span>${zh`当前 ${f} 楼名称：${esc(W.agentName())} · ${modeLabel}`}</span></div>`;
+  };
+  const avatarRow = () => {
+    const f = W.sessionFloor ?? 2, list = W.avatars ?? [], activeId = W.activeAvatarId?.() ?? 'claude-chan', active = resolveAvatarEntry(list, activeId);
+    const floorOv = W.floorAvatarId?.(f) ?? '', isFloor = menu.avatarScope === 'floor';
+    const modeLabel = floorOv ? zh`仅此楼层` : (W.avatarMode === 'manual' && W.customAvatarId) ? zh`全局指定` : zh`按服务商自动切换`;
+    const scopeBtns = `${btn('avatar-scope', esc(zh`仅 ${f} 楼`), '', 'sc', `data-v="floor" aria-pressed="${isFloor}"`)}${btn('avatar-scope', zh`所有楼层`, '', 'sc', `data-v="global" aria-pressed="${!isFloor}"`)}`;
+    const autoBtn = btn('avatar-auto', isFloor ? zh`默认 / 自动` : zh`自动（按服务商）`, '', '', `aria-pressed="${isFloor ? !floorOv : W.avatarMode !== 'manual'}"`);
+    const items = list.map(a => {
+      const pressed = isFloor ? floorOv === a.id : (W.avatarMode === 'manual' && W.customAvatarId === a.id);
+      const autoHit = !pressed && active.id === a.id;
+      const lbl = a.provider && a.provider === W.sessionProvider ? `${a.name} ★` : a.name;
+      return btn('avatar-pick', esc(lbl), '', autoHit ? 'auto-hit' : '', `data-v="${esc(a.id)}" aria-pressed="${pressed}" title="${esc([a.author, a.license].filter(Boolean).join(' · '))}"`);
+    }).join('');
+    return `<div class="qy"><b>${zh`形象`}</b>${scopeBtns}<i class="br"></i>${autoBtn}${items}<span>${zh`当前 ${f} 楼形象：${esc(active.name)} · ${modeLabel}`}${active.license ? ` (${esc(active.license)})` : ''}</span></div>`;
+  };
+  const floorNameRow = () => {
+    const f = W.sessionFloor ?? 2, cur = W.floorName?.(f) ?? '';
+    return `<div class="qy"><b>${zh`楼层名称`}</b>${btn('floor-name-auto', zh`默认`, '', '', `aria-pressed="${!cur}"`)}<input type="text" class="name-in floor-in" maxlength="40" value="${esc(cur)}" placeholder="${esc(`${f}. OG`)}" aria-label="${zh`楼层名称`}">${btn('floor-name-save', zh`应用`, '')}<span>${zh`显示在 ${f} 楼电梯旁墙面与界面中：${esc(cur) || `${f}. OG`}`}</span></div>`;
+  };
+  const setPage = () => {
+    const core = coreRows(), extra = extraRows();
+    return `${core.map((g, i) => rowHtml(g, i)).join('')}${avatarRow()}${nameRow()}${floorNameRow()}${extra.map((g, i) => rowHtml(g, core.length + i)).join('')}<div class="ky"><b>${zh`按键`}</b><p>${esc(keysNow().replace(/ · ` .*$/, ''))}</p></div><div class="ky"><b>${zh`版本`}</b><p>${esc(document.documentElement.dataset.version ?? '')} · ${zh`非官方同人作品，和 Anthropic 没有关系`}</p></div>`;
+  };
   const linkPage = o => `<div class="md">${markdown(o.md)}</div>${o.acts ? `<div class="ac">${o.acts.map(([k, t, cls = '']) => btn(k === 'go' ? k : 'link', t, k === 'go' ? 'Esc' : '', cls, `data-k="${k}"${o.busy ? ' disabled' : ''}`)).join('')}</div>` : ''}`;
-  function drawMenu() {
+  function bindMenuInputs() {
+    const ni = nMenu.querySelector('.name-in:not(.floor-in)');
+    if (ni && !ni.bound_) {
+      ni.bound_ = true;
+      ni.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); W.setAgentName?.(ni.value, menu.nameScope === 'floor' ? { floor: W.sessionFloor } : {}); drawMenu({ resetName: true }); } else if (e.key === 'Escape') { e.preventDefault(); ni.blur(); } };
+    }
+    const fi = nMenu.querySelector('.floor-in');
+    if (fi && !fi.bound_) {
+      fi.bound_ = true;
+      fi.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); W.setFloorName?.(W.sessionFloor, fi.value); drawMenu({ resetFloor: true }); } else if (e.key === 'Escape') { e.preventDefault(); fi.blur(); } };
+    }
+  }
+  function drawMenu(opts = {}) {
     const link = W.watch?.link, page = menu.page === 'link' && !link ? 'look' : menu.page, it = (a, t, key = '') => `<button type="button" class="pl" data-a="${a}"><i class="bg"></i>${t}${key ? `<span class="kbd">${key}</span>` : ''}</button>`, tab = (p, t) => `<button type="button" class="pl${p === page ? ' on' : ''}" data-p="${p}"${p === page ? ' aria-current="true"' : ''}><i class="bg"></i>${t}</button>`;
-    nMenu.innerHTML = `<div class="sh"><header class="pl"><i class="bg"></i><b>${zh`菜单`}</b></header><nav>${it('go', zh`继续`, 'Esc')}${tab('look', zh`外观`)}${tab('set', zh`设置`)}${link ? tab('link', zh`接上客户端`) : ''}${W.mods.player?.mode === 'walk' ? it('door', zh`回到门口`) : ''}</nav>
-      <div class="pn ${page}">${page === 'link' ? linkPage(link.page()) : page === 'set' ? setPage() : lookPage()}</div></div>`;
-    [...nMenu.querySelectorAll('canvas')].forEach((c, i) => plan(c, lays[i], { span: wide, labels: size === 's' ? false : 'few', pad: 0.08, bg: null }));
-    const ni = nMenu.querySelector('.name-in');
-    if (ni) ni.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); W.setAgentName?.(ni.value); drawMenu(); } else if (e.key === 'Escape') { e.preventDefault(); ni.blur(); } };
+    const sh = nMenu.querySelector('.sh');
+    const existingPn = sh?.querySelector('.pn');
+    const samePage = !!(existingPn && existingPn.classList.contains(page));
+    if (!sh || !samePage) {
+      if (!sh) {
+        nMenu.innerHTML = `<div class="sh"><header class="pl"><i class="bg"></i><b>${zh`菜单`}</b></header><nav>${it('go', zh`继续`, 'Esc')}${tab('look', zh`外观`)}${tab('set', zh`设置`)}${link ? tab('link', zh`接上客户端`) : ''}${W.mods.player?.mode === 'walk' ? it('door', zh`回到门口`) : ''}</nav>
+          <div class="pn ${page}">${page === 'link' ? linkPage(link.page()) : page === 'set' ? setPage() : lookPage()}</div></div>`;
+      } else {
+        for (const b of sh.querySelectorAll('nav [data-p]')) {
+          const on = b.dataset.p === page;
+          b.classList.toggle('on', on);
+          on ? b.setAttribute('aria-current', 'true') : b.removeAttribute('aria-current');
+        }
+        const newPn = el('div', `pn ${page}`, page === 'link' ? linkPage(link.page()) : page === 'set' ? setPage() : lookPage());
+        existingPn.replaceWith(newPn);
+      }
+      if (page === 'look') [...nMenu.querySelectorAll('canvas')].forEach((c, i) => plan(c, lays[i], { span: wide, labels: size === 's' ? false : 'few', pad: 0.08, bg: null }));
+      bindMenuInputs();
+      return;
+    }
+    if (page === 'look') {
+      if (opts.redrawCanvases) [...nMenu.querySelectorAll('canvas')].forEach((c, i) => plan(c, lays[i], { span: wide, labels: size === 's' ? false : 'few', pad: 0.08, bg: null }));
+      return;
+    }
+    if (page === 'link') {
+      patch(existingPn, linkPage(link.page()));
+      return;
+    }
+    const scrollTop = existingPn.scrollTop;
+    patch(existingPn, setPage());
+    existingPn.scrollTop = scrollTop;
+    bindMenuInputs();
+    if (opts.resetName) {
+      const ni = existingPn.querySelector('.name-in:not(.floor-in)');
+      if (ni) ni.value = menu.nameScope === 'floor' ? (W.floorAgentName?.(W.sessionFloor ?? 2) ?? '') : (W.customAgentName ?? '');
+    }
+    if (opts.resetFloor) {
+      const fi = existingPn.querySelector('.floor-in');
+      if (fi) fi.value = W.floorName?.(W.sessionFloor ?? 2) ?? '';
+    }
   }
   nMenu.onclick = e => {
     const l = e.target.closest('[data-l]'), p = e.target.closest('[data-p]')?.dataset.p, b = e.target.closest('[data-a]'), a = b?.dataset.a; if (l) return hop(l.dataset.l); if (p) { menu.page = p; return drawMenu(); }
-    if (a === 'name-auto') { W.setAgentName?.(''); return drawMenu(); }
-    if (a === 'name-save') { W.setAgentName?.(nMenu.querySelector('.name-in')?.value ?? ''); return drawMenu(); }
+    if (a === 'name-scope') { menu.nameScope = b.dataset.v === 'global' ? 'global' : 'floor'; return drawMenu({ resetName: true }); }
+    if (a === 'name-auto') { W.setAgentName?.('', menu.nameScope === 'floor' ? { floor: W.sessionFloor } : {}); return drawMenu({ resetName: true }); }
+    if (a === 'name-save') { W.setAgentName?.(nMenu.querySelector('.name-in:not(.floor-in)')?.value ?? '', menu.nameScope === 'floor' ? { floor: W.sessionFloor } : {}); return drawMenu({ resetName: true }); }
+    if (a === 'floor-name-auto') { W.setFloorName?.(W.sessionFloor, ''); return drawMenu({ resetFloor: true }); }
+    if (a === 'floor-name-save') { W.setFloorName?.(W.sessionFloor, nMenu.querySelector('.floor-in')?.value ?? ''); return drawMenu({ resetFloor: true }); }
+    if (a === 'avatar-scope') { menu.avatarScope = b.dataset.v === 'global' ? 'global' : 'floor'; return drawMenu(); }
+    if (a === 'avatar-auto') { W.setAvatar?.('auto', menu.avatarScope === 'floor' ? { floor: W.sessionFloor } : {}); return drawMenu(); }
+    if (a === 'avatar-pick') { W.setAvatar?.(b.dataset.v, menu.avatarScope === 'floor' ? { floor: W.sessionFloor } : {}); return drawMenu(); }
     if (a === 'link') return W.watch.link.act(b.dataset.k); if (a === 'set') return setRows()[+b.dataset.g]?.buttons[+b.dataset.k]?.act?.(); if (a === 'door') W.mods.player?.set?.('board'); if (a || e.target === nMenu) setMenu(false);
   };
   const map = { on: false, at: -1 };
@@ -995,7 +1098,16 @@ export async function init() {
     if (menu.on) { if (!e.repeat) { if (c === 'Escape') setMenu(false); else if (digit && lays[digit - 1] && nMenu.querySelector('.cs')) hop(lays[digit - 1].id); } return true; }
     // 正在打字，只是焦点不在框里了（刚点过上面的记录）：回车照样说出去，方向键翻记录，按别的就回到框里接着打
     if (rep.ink && !paper.on) { if (c === 'Escape') { if (!e.repeat) leaveTalk(); } else if (c.endsWith('Enter') && !native && !e.shiftKey) { e.preventDefault(); if (!e.repeat) sendTalk(); } else if (/^(Arrow(Up|Down)|Page(Up|Down)|Home|End)$/.test(c)) { e.preventDefault(); roll(repBody(), c); } else if (!native && c !== 'Tab') inkBox().focus(); return true; }
-    const open = busy(); if (c === 'Tab' && !open && !bk.on) { e.preventDefault(); if (e.repeat) return true; if (ov.on && ov.pin) setOver(false); else setOver(true); return true; }
+    const open = busy();
+    if (phone.isOpen && !open && !ov.on && !bk.on) {
+      if (c === 'Escape' || (c === 'KeyH' && !e.repeat)) { if (!e.repeat) phone.open(false); return true; }
+      return true;
+    }
+    if (terminal.isOpen && !open && !ov.on && !bk.on) {
+      if (c === 'Escape' || (c === 'KeyK' && !e.repeat)) { if (!e.repeat) terminal.open(false); return true; }
+      return true;
+    }
+    if (c === 'Tab' && !open && !bk.on) { e.preventDefault(); if (e.repeat) return true; if (ov.on && ov.pin) setOver(false); else setOver(true); return true; }
     if (c === 'KeyP' && !e.repeat) { bus.emit('privacy', !priv); return true; }
     if (bk.on) { if (W.ut - bk.at < GUARD) return true; if (MOVE.test(c) && e.repeat) return false; const go = c === 'Enter' || c === 'KeyE' || c === 'Space'; shutBack(go); if (!/^Key[RTC]$/.test(c)) return go || c === 'Escape'; }      // 按的是 R、T、C：收了卡，接着照做
     const told = W.mods.director?.S?.done; if (c === 'KeyR' && !e.repeat && (!cur || paper.on) && (waiting || popped || (told && !told.heard))) { e.preventDefault(); if (waiting) answerWait(); else { makeWay(); setTimeout(() => bus.emit('use', 'hero')); } return true; }      // 她有事找你：不管在看什么，按 R 就到她跟前。晚一拍再过去：刚收起的那个窗口，先把你没说完的字存好
@@ -1011,6 +1123,7 @@ export async function init() {
       if (OK.has(c)) { e.preventDefault(); if (ripe) shutRep(); return true; } return c !== 'Tab';
     }
     if (goods.on) return goodsKey(e);
+    if (minigames.isOpen) return minigames.onKey(e);
     if (c === 'KeyC' && !e.repeat && collect()) return true; if (c === 'KeyT' && !e.repeat && openTodo()) return true;
     if (cur) {
       const { A } = cur, many = A.qs[A.i].multiSelect, N = A.qs[A.i].options.length, focus = document.activeElement?.matches?.('#ui .opts button.opt:focus-visible') ? +document.activeElement.dataset.k : -1;
@@ -1027,6 +1140,7 @@ export async function init() {
     }
     if (c === 'KeyH' && !e.repeat) { phone.toggle(); return true; }
     if (c === 'KeyK' && !e.repeat) { terminal.toggle(); return true; }
+    if (c === 'KeyB' && !e.repeat && minigames.held) { minigames.deliver(); return true; }
     if (phone.isOpen && c === 'Escape') { if (!e.repeat) phone.open(false); return true; }
     if (terminal.isOpen && c === 'Escape') { if (!e.repeat) terminal.open(false); return true; }
     if (devOpen && !ov.on && c === 'Escape') { if (!e.repeat) dev({ open: false }); return true; }      // 有界面先关界面
@@ -1038,7 +1152,7 @@ export async function init() {
     if (c === 'Backquote' && !e.repeat && groups.length && !W.watch) { flip(); return true; }
     return false;
   }
-  const inBox = () => { const a = document.activeElement; if (!a) return null; if (a.closest?.('.termside')) return a; return (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT' || a.isContentEditable) ? a : null; };
+  const inBox = () => { const a = document.activeElement; if (!a) return null; if (a.closest?.('.termside')) return a; return (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.isContentEditable) ? a : null; };
   let warming = false;                                                          // 开门前正在彩排：按什么键都不算数（F5 这些除外），不然会按到假会话、假菜单上
   addEventListener('keydown', e => {
     if (document.activeElement?.closest?.('.termside')) return;
@@ -1063,15 +1177,19 @@ export async function init() {
   addEventListener('keyup', e => {
     if (e.code === 'KeyE' && root.classList.contains('peek')) { root.classList.remove('peek'); foot(); }
     if (e.code === 'Tab' && ov.on && !ov.pin) { if (W.ut - ov.at < 0.25) setOver(true, true); else setOver(false); }
-    if (!inBox()) bus.emit('keyup', e.code);
+    if (!inBox() && !phone.isOpen && !terminal.isOpen) bus.emit('keyup', e.code);
   }, true);
-  root.addEventListener('click', e => { if (e.detail && document.activeElement?.closest?.('#ui button')) document.activeElement.blur(); });      // 鼠标点过的按钮不留焦点：接着按回车是交、是收下，不是再点它一次
+  root.addEventListener('click', e => { const a = document.activeElement; if (e.detail && a?.closest?.('#ui button') && !a.closest('.phone, .termside, .minigame')) a.blur(); });      // 鼠标点过的按钮不留焦点：接着按回车是交、是收下，不是再点它一次
   addEventListener('blur', () => { if (ov.on && !ov.pin) setOver(false); root.classList.remove('peek'); });
-  addEventListener('resize', fit); document.fonts.addEventListener?.('loadingdone', () => { if (cur) seat(); if (menu.on) drawMenu(); });
+  addEventListener('resize', fit); document.fonts.addEventListener?.('loadingdone', () => { if (cur) seat(); if (menu.on) drawMenu({ redrawCanvases: true }); });
 
-  bus.on('use', id => { if (id === 'board') openTodo(); });
+  bus.on('use', id => { if (id === 'board') openTodo(); if (id === 'bulletin') phone.open(true, 'board'); if (id === 'pantry' || id === 'vend' || id === 'printer') { if (!busy()) minigames.open(id); } });
+  bus.on('avatar:list', () => { if (menu.on && menu.page === 'set') drawMenu(); });
+  bus.on('avatar:change', () => { if (menu.on && menu.page === 'set') drawMenu(); });
+  bus.on('floor:name', () => { session(); if (menu.on && menu.page === 'set') drawMenu(); });
+  bus.on('floor:change', () => { if (menu.on && menu.page === 'set') drawMenu(); });
   // 换会话（swap）或换一段演示（quiet）：开着的都收起来，不弹"收回了"。菜单不是哪个会话的，留着
-  function clear(by = 'quiet') { const again = by === 'again', tape = by === 'tape' || again, keep = by === 'swap' || again; if (!tape) W.overlay?.(); if (!again || cur?.kind !== 'ask' || cur.A.shut) closeAsk({ by: keep ? 'swap' : by }); if (rep.on && !again) { if (rep.ink) mute = W.ut + 1.5; shutRep(keep ? {} : { gone: true }); } if (goods.on) shutGoods({ closed: true }); shutBack(false); if (tape) return; if (paper.on) shutPaper(true); if (ov.on) setOver(false); if (by !== 'swap') ov.open.clear(); }      // tape：重演里往前往后跳，你自己开着的回看、总览都留着。again：接着真客户端，同一个会话重摆一次（断线重连、窗口被挡过），你开着的都留着，说话的窗口、答着的题也不收，还在不在由 director.js 的 stay 去对
+  function clear(by = 'quiet') { const again = by === 'again', tape = by === 'tape' || again, keep = by === 'swap' || again; if (!tape) W.overlay?.(); if (minigames.isOpen && !again) minigames.close(); if (!again || cur?.kind !== 'ask' || cur.A.shut) closeAsk({ by: keep ? 'swap' : by }); if (rep.on && !again) { if (rep.ink) mute = W.ut + 1.5; shutRep(keep ? {} : { gone: true }); } if (goods.on) shutGoods({ closed: true }); shutBack(false); if (tape) return; if (paper.on) shutPaper(true); if (ov.on) setOver(false); if (by !== 'swap') ov.open.clear(); }      // tape：重演里往前往后跳，你自己开着的回看、总览都留着。again：接着真客户端，同一个会话重摆一次（断线重连、窗口被挡过），你开着的都留着，说话的窗口、答着的题也不收，还在不在由 director.js 的 stay 去对
 
   // ---- 开门前的彩排：每样界面在开门画面底下先露一次脸 ----
   // 浏览器头一回画一种样子（斜牌子、模糊的影子、斜纹、渐变），要现编一套画法，编的时候整个窗口都得等它：她头一次问你，画面会接连顿住好几下。所以先拿几句假话画一遍，编好了再开门。
@@ -1097,14 +1215,14 @@ export async function init() {
   fit(); drawDev(); meter({ state: 'unknown' }); show(nMt, false);               // 数据来之前两块牌子都先不出现
   return {
     session, todo, meter: o => { meter(o); show(nMt, !!o); }, sub, ask, talk, closeAsk, half, regain, undone, tidy, hold: () => { if (cur?.kind !== 'ask' || cur.A.shut || cur.A.edit) return false; putOff(); return true; }, makeWay, clear, wait, pop, deliver, toast, tip: (id, t) => { if (TIP[id] !== t) { TIP[id] = t; shown = null; } }, clearToasts: title => { for (const t of [...toasts]) if (title ? t.title === title : !t.mine) drop(t, true); }, back, privacy, hint, banner, dev, demoNote,
-    overview, state: overview, phone: (on = true, nextTab, opts) => phone.open(on, nextTab, opts), terminal: (on = true, opts) => terminal.open(on, opts), menu: (on = true, page) => { setMenu(!!on, page); return menu.on === !!on; }, linked: done => { if (!menu.on || menu.page !== 'link') return false; done ? setMenu(false) : drawMenu(); return true; }, map: (on = true) => setMap(!!on), showOverview: (on = true) => setOver(!!on, !!on), paper: (text, title, copy, cut, dir) => openPaper({ text, title, copy, cut, dir }), log: openLog, logged: rows => { if (rows && paper.was) paper.was.rows = rows; for (const v of [paper.log, rep.log]) if (v) { if (rows) v.rows = rows; v.stale = true; } }, auto, zoom, markdown,
+    overview, state: overview, phone: (on = true, nextTab, opts) => phone.open(on, nextTab, opts), terminal: (on = true, opts) => terminal.open(on, opts), minigames, menu: (on = true, page) => { setMenu(!!on, page); return menu.on === !!on; }, linked: done => { if (!menu.on || menu.page !== 'link') return false; done ? setMenu(false) : drawMenu(); return true; }, map: (on = true) => setMap(!!on), showOverview: (on = true) => setOver(!!on, !!on), paper: (text, title, copy, cut, dir) => openPaper({ text, title, copy, cut, dir }), log: openLog, logged: rows => { if (rows && paper.was) paper.was.rows = rows; for (const v of [paper.log, rep.log]) if (v) { if (rows) v.rows = rows; v.stale = true; } }, auto, zoom, markdown,
     warm, room: () => (rep.on && size !== 's' ? nRep.offsetLeft / innerWidth / 2 : terminal.isOpen && size !== 's' ? (innerWidth - terminal.width) / innerWidth / 2 : null),      // 说话的窗口占着右边：她的脸该落在画面多靠左的地方
     get busy() { return busy(); }, get talking() { return rep.on; }, get writing() { return rep.on ? inkBox()?.value ?? rep.text : ''; }, get away() { return paper.on || ov.on || menu.on || goods.on || !!W.overlay; }, get asking() { return cur?.kind === 'ask'; }, get pending() { return !!later; },
     update(dt = 0) {
-      for (const ty of typers.values()) { const t = W.t - ty.t0; if (t >= ty.total) { ty.end(); continue; } let n = Math.max(0, ty.n); while (n < ty.s.length && ty.at[n] <= t) n++; ty.draw(n); }
+      for (const ty of typers.values()) { if (!ty.node.isConnected) { typers.delete(ty.node); continue; } const t = W.t - ty.t0; if (t >= ty.total) { ty.end(); continue; } let n = Math.max(0, ty.n); while (n < ty.s.length && ty.at[n] <= t) n++; ty.draw(n); }
       const beat = Math.floor(W.t), tick = beat !== clock1 && W.mods.director?.atHand?.(); clock1 = beat;      // 她在干活：最底下那一行一秒看一次
       for (const v of [paper.log, rep.log]) if (v?.stale || (v && tick)) { drawLog(v); if (v === rep.log) repEnd(); }
-      if (cur?.A && cur.deaf !== !!W.watch?.deaf) foot(); runSub(); runHint(); runMap(); runPeek(); mind(); runTray(); runGo(); runPop(dt); if (rep.on && (!!rep.o.busy?.() !== rep.busy || (rep.o.note?.() ?? '') !== rep.note || nextNow().k !== rep.nk)) repFoot(); if (rep.on && rep.o.goods && rep.o.goods() !== rep.files) repSide(); W.mods.mouse?.need?.('ui', wants());
+      if (cur?.A && cur.deaf !== !!W.watch?.deaf) foot(); runSub(); runHint(); runMap(); runPeek(); mind(); runTray(); runGo(); runPop(dt); minigames.update({ t: W.t, busy: busy() || ov.on || bk.on }); if (rep.on && (!!rep.o.busy?.() !== rep.busy || (rep.o.note?.() ?? '') !== rep.note || nextNow().k !== rep.nk)) repFoot(); if (rep.on && rep.o.goods && rep.o.goods() !== rep.files) repSide(); W.mods.mouse?.need?.('ui', wants());
       for (const t of [...toasts]) if (!under) { t.seen = (t.seen ?? 0) + dt; if (W.t >= t.end && t.seen >= t.see) drop(t); } else if (t.seen > Math.max(2.5, t.see) && W.t - t.at > 15 && t.end < Infinity) drop(t, true); else t.end += dt;      // 被压着的先等等；已经露过面、又过了一阵的，不再补出来。see：要紧的，窗口被挡着的时候到了点也先不收，至少让你看见这么久
       if (calm !== !!W.reduce) { calm = !!W.reduce; root.classList.toggle('calm', calm); }
     },

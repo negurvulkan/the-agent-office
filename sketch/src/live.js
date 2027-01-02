@@ -5,11 +5,17 @@
 import { W, bus } from 'cw/core.js';
 import { translator } from 'cw/translate.js';
 import { unquote } from 'cw/client.js';
-import { zh, chars, relabel, NAME } from 'cw/lang.js';
+import { zh, chars, relabel, NAME, EN } from 'cw/lang.js';
 
 const LATE = 250;                                                              // 消息在路上要走一小会儿：凡是"等一下，看有没有下文"的，都多等这么多毫秒
 const FULL = 4e6;                                                              // 一个会话在这边最多留这么多字。再多就扔掉，要用的时候让小模组重送一份
-const SLOW = 1200, ECHO = 6000, QUIET = 10000;                                 // 你说的话、答的题：这么久还没人接，说一声正在送；接了、这么久没回音，就说不准；有回音、客户端这么久还没动静，提醒你去看一眼
+const SLOW = 1200, ECHO = 6000, QUIET = 10000, STALL = 45000, FEED_IDLE = 15000; // 你说的话、答的题：这么久还没人接，说一声正在送；接了、这么久没回音，就说不准；有回音、客户端这么久还没动静，提醒你去看一眼；一直卡住就兜底收回
+const relabelNode = v => {
+  if (typeof v === 'string') return relabel(v);
+  if (Array.isArray(v)) { for (let j = 0; j < v.length; j++) v[j] = relabelNode(v[j]); return v; }
+  if (v && typeof v === 'object') for (const k of Object.keys(v)) v[k] = relabelNode(v[k]);
+  return v;
+};
 const BUSY = new Set(['task', 'wait', 'think', 'say', 'askEnd', 'permitEnd', 'planEnd']), NEED = new Set(['ask', 'permit', 'plan']);
 const nap = ms => new Promise(r => setTimeout(r, ms)), clip = (s, n) => { const a = [...String(s).replace(/\s+/g, ' ').trim()]; return a.length > n ? a.slice(0, n - 1).join('') + '…' : a.join(''); };
 
@@ -48,17 +54,30 @@ export function liver({ dir, ui, swap, panel }) {
   // ---- 收 ----
   async function listen() {
     for (;;) {
+      const ac = new AbortController();
+      let timer = null;
+      const armTimeout = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), FEED_IDLE); };
       try {
-        const res = await fetch('/feed'); if (!res.ok) throw new Error(String(res.status)); lost(false);
+        armTimeout();
+        const res = await fetch('/feed', { signal: ac.signal });
+        if (!res.ok || !res.body) throw new Error(String(res.status || 'nobody'));
+        lost(false);
         const from = res.body.pipeThrough(new TextDecoderStream()).getReader(); let rest = '';
-        for (;;) { const { done, value } = await from.read(); if (done) break; const l = (rest + value).split('\n'); rest = l.pop(); for (const s of l) line(s); }
-      } catch { /* 断了，歇一下再连 */ }
+        for (;;) {
+          armTimeout();
+          const { done, value } = await from.read();
+          if (value) { const l = (rest + value).split('\n'); rest = l.pop(); for (const s of l) if (s) line(s); }
+          if (done) { if (rest) line(rest); break; }
+        }
+      } catch { /* 断了，歇一下再连 */ } finally {
+        clearTimeout(timer);
+      }
       lost(true); await nap(1500);
     }
   }
   function line(s) {
-    const i = s.indexOf('\t'), id = s.slice(0, i); let r; try { const raw = s.slice(i + 1), t = relabel(raw); r = JSON.parse(raw); if (t !== raw && r.e !== 'step.piece') r = JSON.parse(t); } catch { return; }      // 一片片来的字先不换记号：下一片从第几个字接，是照原样数的
-    try { if (id) hear(room(id), r, s.length); else if (r.off) gone(r.off, r.why); } catch (e) { W.note('实时', e); }
+    const i = s.indexOf('\t'), id = s.slice(0, i); let r; try { const raw = s.slice(i + 1); if (!raw) return; r = JSON.parse(raw); if (EN && r && typeof r === 'object' && r.e !== 'step.piece') relabelNode(r); } catch { return; }      // 一片片来的字先不换记号：下一片从第几个字接，是照原样数的
+    try { if (id) hear(room(id), r, s.length); else if (r.off) gone(r.off, r.why, r.replacedBy); else if (r.board) bus.emit('board:update', r.board); } catch (e) { W.note('实时', e); }
   }
   const room = id => { let m = rooms.get(id); if (!m) rooms.set(id, m = { id, provider: 'antigravity', providerLabel: 'Antigravity', providerShort: 'AG', accent: '#FC8416', floor: 2, canReply: true, title: '', first: '', root: '', rows: [], size: 0, text: new Map(), tr: null, state: 'idle', rest: 'idle', crew: new Set(), up: true, whole: false, seen: new Set(), looked: 0, lastAt: Date.now(), lastNote: '', ...marks.get(id) }); return m; };
   const shut = m => { if (m.over) marks.delete(m.id); else marks.set(m.id, { met: m.met, seen: m.seen, looked: m.looked }); rooms.delete(m.id); };
@@ -66,6 +85,7 @@ export function liver({ dir, ui, swap, panel }) {
     const d = r.d ?? {}; m.lastAt = r.t || Date.now(); if (r.e === 'past') return d.on ? begin(m, d) : filled(m); if (r.e === 'session.title') { m.title = d.title; return names(); }
     if (r.e === 'session.model') { m.model = d.model || ''; if (m === here) W.setSessionModel?.(m.model); return names(); }
     if (r.e === 'step.close' && !d.agentId) m.rows = m.rows.filter(x => x.e !== 'step.piece');      // 这一步写完了，完整的那份就在这一笔里，零碎的不用留
+    if (r.e === 'turn.complete') for (const it of [...sent.values()]) if (it.session === m.id && it.got) sent.delete(it.id);
     if (/^mail\./.test(r.e)) echo(r.e, d); m.rows.push(r); if (r.e !== 'step.piece' && (m.size += n) > FULL) { m.rows = []; m.size = 0; m.whole = false; }
     if (!m.tr) return; if (m === here) news++; feed(m, r);
   }
@@ -80,6 +100,7 @@ export function liver({ dir, ui, swap, panel }) {
       accent: d.accent || m.accent || '#FC8416',
       floor: Number.isFinite(d.floor) ? d.floor : (m.floor || 2),
       canReply: d.mail ?? m.canReply ?? true,
+      terminalResume: d.terminalResume ?? m.terminalResume,
       now: d.state, grew: m.met && !m.mail && !!d.mail, mail: !!(d.mail ?? true),
     });
   }
@@ -88,7 +109,33 @@ export function liver({ dir, ui, swap, panel }) {
     if (m.now) m.rows.push({ t: Date.now(), e: 'session.state', d: { status: m.now } }); if (!m.met) m.looked = Date.now();
     if (on && (!here || m === here)) show(m); else { build(m); if (on && m === want) head(m); } names();
   }
-  function gone(id, why) { const m = rooms.get(id); if (!m) return; m.up = false; m.over = why === 'end'; if (m === here) cut(); else { shut(m); if (m.over) ui('tidy', id); } names(); }
+  function gone(id, why, replacedBy) {
+    const m = rooms.get(id);
+    if (!m && !replacedBy) return;
+    if (replacedBy) {
+      shelf = shelf.filter(x => x.id !== id);
+      poke();
+      if (want?.id === id || going?.id === id || (here?.id === id && !want && !going && !called)) {
+        want = room(replacedBy);
+        if (going?.id === id) going = null;
+      }
+    }
+    if (m) {
+      m.up = false;
+      m.over = why === 'end';
+      if (m === here) cut();
+      else {
+        shut(m);
+        if (m.over) ui('tidy', id);
+      }
+    }
+    for (const it of [...sent.values()]) {
+      if (it.session !== id) continue;
+      if (replacedBy) { it.session = replacedBy; continue; }
+      undo(it, zh`这个会话在客户端里关掉了`);
+    }
+    names();
+  }
   // ---- 会话单子：小模组只活在跑着的会话里。没在跑的、谁是谁开出来的，从小程序那儿拿（它看客户端自己存的单子）。拿不到就只列跑着的 ----
   // 一行认的是 app，客户端自己的编号，从头到尾不变。id 是 Claude Code 的会话编号：清空重来会换一个，换的当中是空的
   // called：点了一个没在跑的，等客户端把它叫起来，真过去了才算完。calls：第几回点的，点两次、点了又点别的，只认最后一回。going：正换着、还在半路的。parked：该过去了，你开着窗口，说过一声的那个。seat：每一行上回接上来的是哪个会话编号
@@ -126,7 +173,7 @@ export function liver({ dir, ui, swap, panel }) {
     // 一分钟没来，说一声怎么办；你在那边打字要一会儿，再等到五分钟。再往后才来的，不拉你过去了。已经来了、在等你收起窗口的，不算没来
     const late = n => nap(60000).then(() => { if (!mine()) return; if (at(x.app)) return late(n); slow = true; if (n === 1) ui('toast', { title: zh`它还没连上`, text: zh`去客户端里跟它说句话。还不行，就在那边输入 /reload-plugins`, safe: true, sec: 8 }); if (n < 5) late(n + 1); else called = null; names(); }); late(1);
     const at = a => [...rooms.values()].some(m => m !== here && m.tr && m.row?.app === a);
-    post(`/visit?s=${x.app}`).then(r => { if (!r.ok) throw 0; ui('toast', { title: zh`正在客户端里打开`, text: zh`一连上，这边就过去`, safe: true, sec: 8 }); }).catch(() => { if (mine()) called = null; sorry(zh`没能叫客户端打开它`, zh`去客户端里点它`); });
+    post(`/visit?s=${encodeURIComponent(x.app)}`).then(r => { if (!r.ok) throw 0; ui('toast', { title: zh`正在客户端里打开`, text: zh`一连上，这边就过去`, safe: true, sec: 8 }); }).catch(() => { if (mine()) called = null; sorry(zh`没能叫客户端打开它`, zh`去客户端里点它`); });
   }
   const APART = zh`和小程序断开了。一直连不回来，就关掉这个窗口，再打开一次`;
   const cut = () => dir().push({ t: 'link', on: false, ...(!link ? { say: APART } : here.over && { say: zh`这个会话在客户端里关掉了`, word: zh`会话已关闭` }) });
@@ -212,7 +259,7 @@ export function liver({ dir, ui, swap, panel }) {
     }
     const at = new Map(cards.map(x => [x.app, x])), hid = new Map(away.map(x => [x.app, x])), key = x => by.get(x.app)?.id ?? (ids.get(x.id) === x ? x.id : x.app);
     const up = x => { let a = x.from; for (let n = 0; n < 20 && hid.has(a); n++) a = hid.get(a).from; const p = at.get(a); return p && p !== x ? key(p) : undefined; };      // 上级归档了，就往上找还在的那个
-    const next = due(), row = (m, x) => { const off = !m || asleep(m), prov = m?.provider || x?.provider || 'antigravity', pLabel = m?.providerLabel || x?.providerLabel || 'Antigravity', pShort = m?.providerShort || x?.providerShort || 'AG', accent = m?.accent || x?.accent || '#FC8416', floor = m?.floor ?? x?.floor ?? 2; return { id: x ? key(x) : m.id, title: x?.title || (m ? nameOf(m) : folder(x)), state: off ? 'idle' : m.state, here: !!m && (m === here || (!!x && m === next && x.app === here?.app)), provider: prov, providerLabel: pLabel, providerShort: pShort, accent, floor, model: m?.model || x?.model || '', root: m?.root || x?.root || '', canReply: m?.canReply ?? x?.canReply ?? true, lastNote: m?.lastNote || '', lastAt: m?.lastAt || x?.lastTimestamp || 0, ...(off && { say: zh`未连接`, off }), parent: x && up(x) }; };
+    const next = due(), row = (m, x) => { const off = !m || asleep(m), prov = m?.provider || x?.provider || 'antigravity', pLabel = m?.providerLabel || x?.providerLabel || 'Antigravity', pShort = m?.providerShort || x?.providerShort || 'AG', accent = m?.accent || x?.accent || '#FC8416', floor = m?.floor ?? x?.floor ?? 2; return { id: x ? key(x) : m.id, title: x?.title || (m ? nameOf(m) : folder(x)), state: off ? 'idle' : m.state, here: !!m && (m === here || (!!x && m === next && x.app === here?.app)), provider: prov, providerLabel: pLabel, providerShort: pShort, accent, floor, model: m?.model || x?.model || '', root: m?.root || x?.root || '', canReply: m?.canReply ?? x?.canReply ?? true, terminalResume: x?.terminalResume ?? m?.terminalResume, lastNote: m?.lastNote || '', lastAt: m?.lastAt || x?.lastTimestamp || 0, ...(off && { say: zh`未连接`, off }), parent: x && up(x) }; };
     const list = [...loose.map(m => row(m)), ...cards.filter(x => !loose.some(m => m.id === x.id)).map(x => row(by.get(x.app), x))];
     if (here) dir().push({ t: 'session', id: here.id, title: nameOf(here), name: folder(here) }); dir().push({ t: 'sessions', list });
     bus.emit('phone:sync', { sessions: list, hereId: here?.id ?? null });
@@ -226,16 +273,16 @@ export function liver({ dir, ui, swap, panel }) {
     const d = dir(), T = W.t, now = Date.now(), same = m === here, dead = !same && here && !here.up && (here.over || (seat.get(here.app) ?? here.id) !== here.id) ? here.id : null, anew = !here && (told || put); ui('linked', mod?.state !== 'old'); if (here) part(here); if (!same) { came = here?.up ? here.id : null; if (here && !here.up) shut(here); ui('clearToasts'); } here = m; want = null; if (m.app && m.app === called) called = null;
     const xMeta = cardOf(m);
     const floorNum = m.floor ?? xMeta?.floor ?? 2;
-    const provInfo = { provider: m.provider || xMeta?.provider || 'antigravity', providerLabel: m.providerLabel || xMeta?.providerLabel || 'Antigravity', providerShort: m.providerShort || xMeta?.providerShort || 'AG', accent: m.accent || xMeta?.accent || '#FC8416', floor: floorNum, model: m.model || xMeta?.model || '' };
+    const provInfo = { provider: m.provider || xMeta?.provider || 'antigravity', providerLabel: m.providerLabel || xMeta?.providerLabel || 'Antigravity', providerShort: m.providerShort || xMeta?.providerShort || 'AG', accent: m.accent || xMeta?.accent || '#FC8416', floor: floorNum, model: m.model || xMeta?.model || '', root: m.root || xMeta?.root || '' };
     W.setSessionContext?.(provInfo);
     W.mods.room?.setFloor?.(floorNum, provInfo);
     W.mods.city?.setFloor?.(floorNum);
-    d.reset({ swap: true, again: same, anew: m.id }); d.push({ t: 'link', on: true }); names(); W.now = () => new Date(past ? at : Date.now());
+    d.reset({ swap: true, again: same, anew: m.id }); d.push({ t: 'link', on: true }); W.now = () => new Date(past ? at : Date.now());
     m.before = r => { W.t = T - Math.max(0, now - r.t) / 1000; }; d.join(() => { try { build(m); } finally { W.t = T; m.before = null; } for (const it of sent.values()) if (it.kind === 'answer' && d.S.ask?.id === it.ask) d.S.ask.sent = true; }); names(); sync(); if (dead) ui('tidy', dead); woke(); if (!m.up || !link) cut(); else if (anew) ui('toast', { title: zh`接上了`, text: nameOf(m), level: 'done' });      // sent：答案还在路上的，别又当成没答
     ui('demoNote', m.mail ? zh`实时` : zh`实时 · 只能看`); if (m.grew) { m.grew = false; ui('toast', { title: zh`现在能说话、答题了`, text: zh`走到她跟前按 E`, level: 'done', safe: true, sec: 8, see: 5 }); } if (!m.mail && !m.warned) first?.then(() => { if (here !== m || m.warned || mod?.state === 'old') return; m.warned = true; ui('toast', { title: zh`这个会话只能看`, text: mod?.state === 'ok' ? zh`它用的还是旧的小模组。过半分钟左右会自己换成新的；一直没换，就新开一个会话` : zh`它用的还是旧的小模组。新开一个会话，就能在这儿说话、答题`, safe: true, sec: 8 }); });
   }
   const sync = () => { base = [Date.now(), W.t]; glance = base[0]; news = 0; };
-  const again = m => { want = m; post(`/again?s=${m.id}`).catch(() => {}); };
+  const again = m => { want = m; post(`/again?s=${encodeURIComponent(m.id)}`).catch(() => {}); };
   function go(id) {
     const m = rooms.get(id);
     const x = shelf.find(s => s.id === id || s.app === id);
@@ -271,7 +318,7 @@ export function liver({ dir, ui, swap, panel }) {
   const sent = new Map(); let serial = 0;                                      // 送出去、还没回音的
   async function tell(session, letter) {
     const id = Date.now().toString(36) + (++serial).toString(36), it = { id, session, ...letter }; sent.set(id, it); nap(SLOW).then(() => { if (sent.has(id) && !it.got) tip(it, zh`正在送过去…`, '', { sec: 7 }); });
-    const r = await post(`/tell?s=${session}`, JSON.stringify({ id, ...letter })).then(r => (r.ok ? r.json() : null)).catch(() => null); if (!r?.took) return undo(it, zh`客户端那边没接，等一下再试一次`);
+    const r = await post(`/tell?s=${encodeURIComponent(session)}`, JSON.stringify({ id, ...letter })).then(r => (r.ok ? r.json() : null)).catch(() => null); if (!r?.took) return undo(it, zh`客户端那边没接，等一下再试一次`);
     await nap(ECHO); if (!it.got) undo(it, zh`没等到回音，去客户端看一眼`, true);
   }
   const tip = (it, title, text, more) => { const m = here?.id !== it.session && rooms.get(it.session); ui('toast', { title, text: [m && nameOf(m), text].filter(Boolean).join(zh`：`), safe: 'title', over: zh`正在送过去…`, ...more }); };      // 已经换去别的会话的，带上是哪一个
@@ -281,7 +328,13 @@ export function liver({ dir, ui, swap, panel }) {
   }
   // 小模组回话了。没进去的，字在这里还你：手上这份是原话，那边送回来的裁短过、遮过钥匙。怎么说，你正看着的那个会话归 translate.js；已经换走的、正在重送整份的，在这里说一声
   function echo(e, d) {
-    const it = sent.get(d.id), say = it?.kind === 'say', mine = here?.id === it?.session; if (!it) return; ui('clearToasts', zh`正在送过去…`); if (e === 'mail.got') { it.got = true; if (!d.isBusy) nap(QUIET).then(() => { if (sent.has(it.id)) tip(it, zh`话交过去了，客户端还没动静`, zh`去客户端看一眼`, { sec: 8 }); }); return; }
+    const it = sent.get(d.id), say = it?.kind === 'say', mine = here?.id === it?.session; if (!it) return; ui('clearToasts', zh`正在送过去…`);
+    if (e === 'mail.got') {
+      it.got = true;
+      if (!d.isBusy) nap(QUIET).then(() => { if (sent.has(it.id)) tip(it, zh`话交过去了，客户端还没动静`, zh`去客户端看一眼`, { sec: 8 }); });
+      nap(STALL).then(() => { if (sent.has(it.id)) undo(it, zh`没等到回音，去客户端看一眼`, true); });
+      return;
+    }
     if (!say && d.state === 'no') return undo(it, zh`那边没看懂，再答一次`); if (!say && d.state === 'late' && mine && dir().S.ask?.id === it.ask) return undo(it, zh`这道题要去客户端里答`); sent.delete(d.id); if (!say || d.state === 'in') return;      // late：别处先答了，那边会来说
     if (d.state === 'no') dir().giveBack(it.session, it.text); if (!mine || !here.tr) tip(it, ...dir().unsent(d.state === 'box', d.why === 'command'), d.state === 'box' ? { sec: 12, see: 5 } : { level: 'fail' });
   }
@@ -322,7 +375,7 @@ export function liver({ dir, ui, swap, panel }) {
     // 一打开页面就先连上，等开了门再摆
     connect() {
       // 小程序打开这个窗口时，网址里带着一张用过就作废的票，拿它换进门的凭证。刷新、换布景重开的，凭证还在
-      const h = location.hash.slice(1), door = h ? post('/enter', h).then(r => { if (r.ok) history.replaceState(null, '', location.pathname + location.search); }).catch(() => {}) : Promise.resolve(); W.watch = WATCH; first = door.then(() => { bus.emit('auth:ready'); listen(); browse(); return look(); }); held = door.then(() => fetch('/keep')).then(r => (r.ok ? r.json() : null)).then(k => { last = k?.kept?.at; return k; }).catch(() => null);
+      const h = location.hash.slice(1), door = h ? post('/enter', h).then(r => { if (r.ok) history.replaceState(null, '', location.pathname + location.search); }).catch(() => {}) : Promise.resolve(); W.watch = WATCH; first = door.then(() => { bus.emit('auth:ready'); W.refreshAvatars?.(); listen(); browse(); return look(); }); held = door.then(() => fetch('/keep')).then(r => (r.ok ? r.json() : null)).then(k => { last = k?.kept?.at; return k; }).catch(() => null);
       addEventListener('pagehide', () => { if (kept != null) navigator.sendBeacon('/keep', mine()); navigator.sendBeacon('/bye'); });      // 走之前把最后写的几个字也存上，再打个招呼：这是正常走的，不是崩了
       bus.on('answer', a => { if (on && a.list) tell(a.session, { kind: 'answer', ask: a.id, picks: a.list.map(x => x.picks), own: a.list.map(x => x.own) }); keep(true); }); bus.on('message', a => { if (on) tell(a.session, { kind: 'say', text: a.text }); keep(true); });
       bus.on('phone:send', a => { if (on && a?.session && a?.text) tell(a.session, { kind: 'say', text: a.text }); });

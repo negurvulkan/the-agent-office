@@ -52,6 +52,12 @@ export const PROVIDERS = {
 
 const BY_PREFIX = new Map(Object.values(PROVIDERS).map((p) => [p.prefix, p]));
 
+export function sessionUuid(value) {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase()
+    : null;
+}
+
 export function getProvider(idOrPrefix) {
   return PROVIDERS[idOrPrefix] ?? BY_PREFIX.get(idOrPrefix) ?? PROVIDERS.antigravity;
 }
@@ -61,15 +67,13 @@ export function getProvider(idOrPrefix) {
  * Existing unprefixed IDs default to `hintProvider` (antigravity for legacy hooks).
  */
 export function normalizeSessionId(rawId, hintProvider = 'antigravity') {
-  const clean = String(rawId ?? 'default')
-    .trim()
-    .replace(/[^A-Za-z0-9_-]/g, '_');
-  const m = /^(ag|cc|cx|oc)_(.+)$/.exec(clean);
-  if (m) {
-    return { id: clean, rawId: m[2], provider: getProvider(m[1]) };
-  }
-  const provider = getProvider(hintProvider);
-  return { id: `${provider.prefix}_${clean}`, rawId: clean, provider };
+  const trimmed = String(rawId ?? '').trim();
+  const clean = (trimmed || 'default').replace(/[^A-Za-z0-9_-]/g, '_');
+  const m = /^(ag|cc|cx|oc)_(.*)$/.exec(clean);
+  const provider = getProvider(m?.[1] ?? hintProvider);
+  const raw = m ? (m[2] || 'default') : clean;
+  const canonical = provider.id !== 'opencode' ? sessionUuid(raw) ?? raw : raw;
+  return { id: `${provider.prefix}_${canonical}`, rawId: canonical, provider };
 }
 
 /** Check which providers have local state directories or hooks on this machine. */

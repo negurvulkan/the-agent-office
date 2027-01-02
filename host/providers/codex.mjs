@@ -5,15 +5,18 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cut, trim } from '../../anti-office-plugin/lib/redact.mjs';
 import {
-  buildCanonicalHistoryBundle,
+  buildSubagentReportEvent,
+  buildSubagentSpawnEvents,
   buildToolResult,
   canonicalizeTool,
+  HistoryAccumulator,
   makeContextMeasure,
   parseJsonlFile,
+  tailJsonlFile,
   titleFromPrompt,
   walkJsonlFiles,
 } from './base.mjs';
-import { PROVIDERS } from './registry.mjs';
+import { PROVIDERS, sessionUuid } from './registry.mjs';
 
 const MAX_SESSIONS = 12;
 const CODEX_WRAPPER_RE = /^\s*<(environment_context|permissions instructions|collaboration_mode|skills_instructions|user_instructions|AGENTS\.md)\b/i;
@@ -163,10 +166,92 @@ export function summarizeCodexEntries(entries, fallbackName) {
   };
 }
 
+function resetCodexMeta(state) {
+  state.hasExplicitTitle = false;
+  state.startedAt = 0;
+  state.lastMetaTs = 0;
+  state.title = '';
+  state.root = '';
+  state.model = '';
+  state.status = 'idle';
+  state.emittedModel = '';
+  state.toolMap?.clear();
+  state.activeSubagents?.clear();
+  state.agentIdAliases?.clear();
+  state.stepCounter = 0;
+  state.activeTurnId = '';
+}
+
+function applyCodexMetaEntry(state, e) {
+  const ts = Date.parse(e?.timestamp ?? '') || 0;
+  if (ts > (state.lastMetaTs ?? 0)) state.lastMetaTs = ts;
+
+  if (e?.type === 'session_meta') {
+    const p = e.payload ?? e;
+    if (!state.startedAt && ts) state.startedAt = ts;
+    if (p.cwd) state.root = String(p.cwd);
+    if (p.model) state.model = String(p.model);
+    if (p.aiTitle || p.title) {
+      state.hasExplicitTitle = true;
+      state.title = titleFromPrompt(p.aiTitle || p.title, state.title);
+    }
+    return;
+  }
+
+  if (e?.type === 'turn_context') {
+    const p = e.payload ?? e;
+    if (p.cwd) state.root = String(p.cwd);
+    if (p.model) state.model = String(p.model);
+    return;
+  }
+
+  if (e?.type === 'token_usage_record') {
+    const p = e.payload ?? e;
+    if (p.model) state.model = String(p.model);
+    return;
+  }
+
+  if (e?.type === 'event_msg') {
+    const p = e.payload ?? e;
+    if (p.type === 'task_started') {
+      state.status = 'busy';
+    } else if (p.type === 'user_message') {
+      const txt = extractCleanUserPrompt(p);
+      if (txt && !state.hasExplicitTitle) {
+        state.hasExplicitTitle = true;
+        state.title = titleFromPrompt(txt, state.title);
+      }
+      state.status = 'busy';
+    } else if (p.type === 'task_complete') {
+      state.status = 'idle';
+    } else if (p.type === 'exec_approval_request' || p.type === 'apply_patch_approval_request') {
+      state.status = 'wait';
+    } else if (p.type === 'turn_aborted') {
+      state.status = 'stop';
+    }
+    return;
+  }
+
+  if (e?.type === 'response_item') {
+    const p = e.payload ?? e;
+    if (p.type === 'message' && p.role === 'user') {
+      const txt = extractCleanUserPrompt(p);
+      if (txt && !state.hasExplicitTitle) {
+        state.hasExplicitTitle = true;
+        state.title = titleFromPrompt(txt, state.title);
+      }
+      if (txt) state.status = 'busy';
+    } else if (p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'reasoning') {
+      state.status = 'busy';
+    }
+  }
+}
+
 export class CodexProvider {
   constructor() {
     this.provider = PROVIDERS.codex;
     this.sessions = new Map();
+    this.transcriptIds = new Map();
     this.hookSeen = new Map();
   }
 
@@ -194,63 +279,97 @@ export class CodexProvider {
   scan({ onSessionActive, onEvents, assignFloor }) {
     const discovered = this.discover();
     const now = Date.now();
+    const transcriptIds = new Map();
 
     for (const item of discovered) {
-      let state = this.sessions.get(item.id);
-      const isNew = !state;
-      if (!state) {
-        state = {
-          id: item.id,
-          rawId: item.rawId,
-          provider: 'codex',
-          providerLabel: this.provider.name,
-          providerShort: this.provider.short,
-          accent: this.provider.accent,
-          layout: this.provider.layout,
-          canReply: true,
-          floor: null,
-          transcriptPath: item.transcriptPath,
-          root: '',
-          title: '',
-          model: '',
-          lastTimestamp: item.mtimeMs,
-          status: 'idle',
-          processedIndex: -1,
-          mtimeMs: 0,
-          size: 0,
-          emittedModel: '',
-          toolMap: new Map(),
-          stepCounter: 0,
-          activeTurnId: '',
-        };
-        this.sessions.set(item.id, state);
+      const previousId = this.transcriptIds.get(item.transcriptPath);
+      const previous = this.sessions.get(previousId);
+      if (previous && previous.transcriptPath === item.transcriptPath && previous.mtimeMs === item.mtimeMs && previous.size === item.size) {
+        transcriptIds.set(item.transcriptPath, previousId);
+        continue;
       }
 
-      if (state.mtimeMs === item.mtimeMs && state.size === item.size) continue;
+      let state = previous && previous.transcriptPath === item.transcriptPath ? previous : null;
+      let newEntries;
+      let reset = false;
+      let resumeId = state?.resumeId ?? null;
+      let id = state?.id ?? item.id;
+
+      if (state) {
+        ({ entries: newEntries, reset } = tailJsonlFile(item.transcriptPath, state));
+        if (reset) resetCodexMeta(state);
+        if (!newEntries.length) {
+          transcriptIds.set(item.transcriptPath, id);
+          state.mtimeMs = item.mtimeMs;
+          state.size = item.size;
+          continue;
+        }
+      } else {
+        const tailState = { byteOffset: 0, ino: null };
+        ({ entries: newEntries, reset } = tailJsonlFile(item.transcriptPath, tailState));
+        if (!newEntries.length) continue;
+        const sessionMeta = newEntries.find((entry) => entry?.type === 'session_meta');
+        resumeId = sessionUuid(sessionMeta?.payload?.id);
+        id = resumeId ? `cx_${resumeId}` : item.id;
+        state = this.sessions.get(id) ?? null;
+        if (!state) {
+          state = {
+            id,
+            rawId: resumeId ?? item.rawId,
+            provider: 'codex',
+            providerLabel: this.provider.name,
+            providerShort: this.provider.short,
+            accent: this.provider.accent,
+            layout: this.provider.layout,
+            canReply: true,
+            floor: null,
+            transcriptPath: item.transcriptPath,
+            root: '',
+            title: '',
+            model: '',
+            lastTimestamp: item.mtimeMs,
+            status: 'idle',
+            byteOffset: tailState.byteOffset,
+            ino: tailState.ino,
+            mtimeMs: 0,
+            size: 0,
+            lastMetaTs: 0,
+            hasExplicitTitle: false,
+            emittedModel: '',
+            toolMap: new Map(),
+            activeSubagents: new Map(),
+            agentIdAliases: new Map(),
+            stepCounter: 0,
+            activeTurnId: '',
+          };
+          this.sessions.set(id, state);
+        } else {
+          state.byteOffset = tailState.byteOffset;
+          state.ino = tailState.ino;
+          resetCodexMeta(state);
+        }
+        state.isFreshState = true;
+      }
+
+      const isNew = !!state.isFreshState;
+      delete state.isFreshState;
+      transcriptIds.set(item.transcriptPath, id);
       state.mtimeMs = item.mtimeMs;
       state.size = item.size;
+      state.transcriptPath = item.transcriptPath;
+      if (resumeId) state.resumeId = resumeId;
 
-      const entries = parseJsonlFile(item.transcriptPath);
-      if (!entries.length) continue;
-
-      const meta = summarizeCodexEntries(entries, item.rawId);
-      state.title = meta.title;
-      if (meta.root) state.root = meta.root;
-      if (meta.model) state.model = meta.model;
-      state.lastTimestamp = meta.lastTimestamp || item.mtimeMs;
-      state.status = meta.status;
-      state.floor ??= assignFloor(item.id, 'codex', state.root);
+      for (const entry of newEntries) applyCodexMetaEntry(state, entry);
+      if (!state.hasExplicitTitle) state.title = state.root ? basename(state.root) : (state.rawId || 'Codex CLI');
+      state.lastTimestamp = state.lastMetaTs || item.mtimeMs;
+      state.floor ??= assignFloor(id, 'codex', state.root, state.startedAt);
 
       if (isNew) {
-        state.processedIndex = entries.length - 1;
         onSessionActive(state);
         continue;
       }
 
-      const hookLive = now - (this.hookSeen.get(item.id) ?? 0) < 4000;
-      const newEntries = entries.slice(state.processedIndex + 1);
-      if (!newEntries.length) continue;
-      state.processedIndex = entries.length - 1;
+      const hookLive = now - (this.hookSeen.get(id) ?? 0) < 4000;
 
       onSessionActive(state);
       const events = [];
@@ -259,11 +378,14 @@ export class CodexProvider {
       }
       if (events.length) onEvents(state, events);
     }
+    this.transcriptIds = transcriptIds;
   }
 
   translateEntry(state, entry, events, hookLive) {
     const t = Date.parse(entry?.timestamp ?? '') || Date.now();
     const p = entry?.payload ?? entry;
+    state.activeSubagents ??= new Map();
+    state.agentIdAliases ??= new Map();
 
     if ((entry?.type === 'session_meta' || entry?.type === 'turn_context' || entry?.type === 'token_usage_record') && p.model && p.model !== state.emittedModel) {
       state.emittedModel = String(p.model);
@@ -273,7 +395,6 @@ export class CodexProvider {
     if (entry?.type === 'event_msg') {
       if (p.type === 'task_started') {
         state.activeTurnId = p.turn_id || `cx_${t}`;
-        state.status = 'busy';
         events.push({ t, e: 'session.state', d: { status: 'busy' } });
       } else if (p.type === 'user_message' && !hookLive) {
         const text = extractCleanUserPrompt(p);
@@ -296,22 +417,45 @@ export class CodexProvider {
           });
         }
       } else if (p.type === 'exec_approval_request' || p.type === 'apply_patch_approval_request') {
-        const cmd = Array.isArray(p.command) ? p.command.join(' ') : (p.command ?? p.reason ?? 'Approval required');
-        events.push({ t, e: 'permit', d: { id: p.call_id || `apr_${t}`, tool: 'Bash', what: cut(cmd, 200) } });
-      } else if (p.type === 'task_complete' && !hookLive) {
-        state.status = 'idle';
-        const answer = p.last_agent_message ? String(p.last_agent_message) : '';
-        events.push({ t, e: 'turn.complete', d: trim({ reason: 'answer', answer: cut(answer, 20000), files: [], made: [] }, 20000) });
-        events.push({ t: t + 1, e: 'session.state', d: { status: 'idle' } });
+        const filePath = p.type === 'apply_patch_approval_request'
+          ? (p.file_path || (p.changes && typeof p.changes === 'object' ? Object.keys(p.changes)[0] : ''))
+          : '';
+        if (filePath) {
+          events.push({ t, e: 'permission.ask', d: { id: p.call_id || `apr_${t}`, tool: 'Edit', input: { file_path: String(filePath) } } });
+        } else {
+          const cmd = Array.isArray(p.command) ? p.command.join(' ') : (p.command ?? p.reason ?? 'Approval required');
+          events.push({ t, e: 'permission.ask', d: { id: p.call_id || `apr_${t}`, tool: 'Bash', input: { command: cut(String(cmd), 400) } } });
+        }
+      } else if (p.type === 'task_complete') {
+        state.activeTurnId = '';
+        if (!hookLive) {
+          for (const aid of state.activeSubagents.keys()) {
+            events.push(buildSubagentReportEvent({ t, agentId: aid, status: 'completed' }));
+          }
+          const answer = p.last_agent_message ? String(p.last_agent_message) : '';
+          events.push({ t, e: 'turn.complete', d: trim({ reason: 'answer', answer: cut(answer, 20000), files: [], made: [] }, 20000) });
+          events.push({ t: t + 1, e: 'session.state', d: { status: 'idle' } });
+        }
+        state.activeSubagents.clear();
       } else if (p.type === 'turn_aborted') {
-        state.status = 'stop';
-        events.push({ t, e: 'stop', d: { why: 'interrupt' } });
+        state.activeTurnId = '';
+        for (const aid of state.activeSubagents.keys()) {
+          events.push(buildSubagentReportEvent({ t, agentId: aid, status: 'stopped' }));
+        }
+        state.activeSubagents.clear();
+        if (p.reason === 'error') {
+          events.push({ t, e: 'turn.complete', d: trim({ reason: 'error', error: String(p.error || 'Turn aborted') }, 4000) });
+        } else {
+          events.push({ t, e: 'interrupt', d: { reason: String(p.reason || 'interrupted') } });
+        }
+        events.push({ t: t + 1, e: 'session.state', d: { status: 'idle' } });
       }
       return;
     }
 
-    if (entry?.type === 'response_item' && !hookLive) {
+    if (entry?.type === 'response_item') {
       if (p.type === 'message' && p.role === 'user') {
+        if (hookLive) return;
         const text = extractCleanUserPrompt(p);
         if (text) {
           events.push({ t, e: 'prompt.submit', d: trim({ text, origin: { kind: 'composer' } }, 6000) });
@@ -320,6 +464,7 @@ export class CodexProvider {
           events.push({ t, e: 'step.block', d: { turnId, index: state.stepCounter, at: 0, kind: 'thinking' } });
         }
       } else if (p.type === 'reasoning') {
+        if (hookLive) return;
         const summaryText = Array.isArray(p.summary) ? p.summary.map((s) => s?.text ?? '').filter(Boolean).join(' ') : '';
         const turnId = `cx_${++state.stepCounter}`;
         events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
@@ -335,24 +480,95 @@ export class CodexProvider {
         const [name, input] = parseCodexToolCall(p.name, p.arguments ?? p.input);
         const callId = p.call_id || `cx_${++state.stepCounter}`;
         const turnId = `cx_${++state.stepCounter}`;
-        state.toolMap.set(callId, { name, input });
-        events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
-        events.push({ t, e: 'step.tool', d: { turnId, index: state.stepCounter, at: 0, id: callId, name } });
-        events.push({
-          t,
-          e: 'step.close',
-          d: { turnId, index: state.stepCounter, agentId: null, stopReason: 'tool_use', blocks: [{ at: 0, kind: 'tool', id: callId, name, text: null, input: trim(input, 8000) }] },
-        });
+        state.toolMap.set(callId, { name, rawName: p.name, input });
+        if (!hookLive) {
+          events.push({ t, e: 'step.open', d: { turnId, index: state.stepCounter, agentId: null } });
+          events.push({ t, e: 'step.tool', d: { turnId, index: state.stepCounter, at: 0, id: callId, name } });
+          events.push({
+            t,
+            e: 'step.close',
+            d: { turnId, index: state.stepCounter, agentId: null, stopReason: 'tool_use', blocks: [{ at: 0, kind: 'tool', id: callId, name, text: null, input: trim(input, 8000) }] },
+          });
+        }
+        if (name === 'Agent') {
+          const agentId = `sub_${callId}`;
+          state.activeSubagents.set(agentId, { toolUseId: callId });
+          state.agentIdAliases.set(callId, agentId);
+          if (!hookLive) {
+            events.push(...buildSubagentSpawnEvents({
+              t: t + 1,
+              toolUseId: callId,
+              agentId,
+              name: input.name || input.agent_type || 'Codex Helper',
+              description: input.description || input.agent_type || 'Subagent',
+              prompt: input.prompt || input.message || '',
+              type: input.agent_type || 'subagent',
+            }));
+          }
+        } else if (p.name === 'send_input' && input?.id && !hookLive) {
+          const aid = state.agentIdAliases.get(String(input.id));
+          if (aid && state.activeSubagents.has(aid)) {
+            events.push({ t: t + 1, e: 'step.open', d: { turnId: `cx_${++state.stepCounter}`, index: state.stepCounter, agentId: aid } });
+            events.push({ t: t + 1, e: 'step.block', d: { turnId: `cx_${state.stepCounter}`, index: state.stepCounter, at: 0, kind: 'thinking', agentId: aid } });
+          }
+        }
       } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
         const callId = p.call_id || '';
         const prev = state.toolMap.get(callId);
         const output = extractOutputText(p.output);
-        events.push({
-          t,
-          e: 'tool.done',
-          d: trim({ id: callId, tool: prev?.name ?? 'tool', input: prev?.input ?? {}, result: buildToolResult(prev?.name, prev?.input ?? {}, output) }, 8000),
-        });
-      } else if (p.type === 'message' && p.role === 'assistant') {
+        if (!hookLive) {
+          events.push({
+            t,
+            e: 'tool.done',
+            d: trim({ id: callId, tool: prev?.name ?? 'tool', input: prev?.input ?? {}, result: buildToolResult(prev?.name, prev?.input ?? {}, output) }, 8000),
+          });
+        }
+        if (prev?.name === 'Agent') {
+          const agentId = state.agentIdAliases.get(callId) || `sub_${callId}`;
+          const parsed = parseArgsJson(output);
+          if (parsed?.agent_id) {
+            state.agentIdAliases.set(String(parsed.agent_id), agentId);
+          } else if (state.activeSubagents.has(agentId)) {
+            state.activeSubagents.delete(agentId);
+            if (!hookLive) {
+              events.push(buildSubagentReportEvent({
+                t: t + 1,
+                agentId,
+                status: parsed?.error ? 'failed' : 'completed',
+                text: parsed?.error || output,
+              }));
+            }
+          }
+        } else if (prev?.rawName === 'close_agent' && prev.input?.id) {
+          const agentId = state.agentIdAliases.get(String(prev.input.id));
+          if (agentId && state.activeSubagents.has(agentId)) {
+            state.activeSubagents.delete(agentId);
+            if (!hookLive) {
+              events.push(buildSubagentReportEvent({ t: t + 1, agentId, status: 'stopped', text: output }));
+            }
+          }
+        } else if (prev?.rawName === 'wait_agent' || prev?.rawName === 'wait') {
+          const parsed = parseArgsJson(output);
+          const statusMap = parsed?.status && typeof parsed.status === 'object' ? parsed.status : null;
+          if (statusMap) {
+            for (const [rawAgentId, st] of Object.entries(statusMap)) {
+              const aid = state.agentIdAliases.get(rawAgentId);
+              if (!aid || !state.activeSubagents.has(aid) || !st || typeof st !== 'object') continue;
+              if ('completed' in st || 'errored' in st || 'shutdown' in st) {
+                state.activeSubagents.delete(aid);
+                if (!hookLive) {
+                  events.push(buildSubagentReportEvent({
+                    t: t + 1,
+                    agentId: aid,
+                    status: 'errored' in st ? 'failed' : 'shutdown' in st ? 'stopped' : 'completed',
+                    text: String(st.completed ?? st.errored ?? st.shutdown ?? ''),
+                  }));
+                }
+              }
+            }
+          }
+        }
+      } else if (p.type === 'message' && p.role === 'assistant' && !hookLive) {
         const text = extractMessageText(p);
         if (!text) return;
         if (p.phase === 'commentary') {
@@ -378,10 +594,7 @@ export class CodexProvider {
     if (!entries.length) return null;
 
     const now = Date.now();
-    const rows = [];
-    const files = new Map();
-    const made = new Map();
-    let lastContext = null;
+    const acc = new HistoryAccumulator(now);
 
     for (const e of entries) {
       const t = Date.parse(e?.timestamp ?? '') || now;
@@ -389,34 +602,26 @@ export class CodexProvider {
 
       if (e?.type === 'event_msg') {
         if (p.type === 'user_message') {
-          const text = extractCleanUserPrompt(p);
-          if (text) rows.push({ who: 'you', text: cut(text, 2000), ago: Math.max(0, (now - t) / 60000) });
+          acc.addUser(extractCleanUserPrompt(p), t);
         } else if (p.type === 'task_complete' && p.last_agent_message) {
-          rows.push({ who: 'claude', text: cut(String(p.last_agent_message), 6000), ago: Math.max(0, (now - t) / 60000) });
+          acc.addAssistant(String(p.last_agent_message), t, 6000);
         } else if (p.type === 'token_count' && p.info?.total_token_usage) {
           const used = p.info.total_token_usage.input_tokens ?? p.info.total_token_usage.total_tokens;
-          lastContext = makeContextMeasure(used, p.info.model_context_window ?? 200_000) ?? lastContext;
+          acc.setContext(makeContextMeasure(used, p.info.model_context_window ?? 200_000));
         }
       } else if (e?.type === 'response_item') {
         if (p.type === 'message' && p.role === 'user') {
-          const text = extractCleanUserPrompt(p);
-          if (text) rows.push({ who: 'you', text: cut(text, 2000), ago: Math.max(0, (now - t) / 60000) });
+          acc.addUser(extractCleanUserPrompt(p), t);
         } else if (p.type === 'function_call' || p.type === 'custom_tool_call') {
           const [name, input] = parseCodexToolCall(p.name, p.arguments ?? p.input);
-          const result = buildToolResult(name, input);
-          rows.push({ who: 'do', tool: name, input: trim(input, 800), result: trim(result, 800) });
-          if (input.file_path && (name === 'Write' || name === 'Edit')) {
-            files.set(input.file_path, { path: input.file_path, plus: 1, minus: 0, ...(name === 'Write' && { isNew: true }) });
-            if (name === 'Write') made.set(input.file_path, { path: input.file_path, at: t });
-          }
+          acc.addTool(name, input, null, t);
         } else if (p.type === 'message' && p.role === 'assistant' && p.phase === 'commentary') {
-          const text = extractMessageText(p);
-          if (text) rows.push({ who: 'claude', text: cut(text, 4000), ago: Math.max(0, (now - t) / 60000) });
+          acc.addAssistant(extractMessageText(p), t, 4000);
         }
       }
     }
 
-    return buildCanonicalHistoryBundle({
+    return acc.toBundle({
       id: canonicalId,
       providerId: 'codex',
       floor: state.floor,
@@ -424,10 +629,6 @@ export class CodexProvider {
       root: state.root,
       model: state.model,
       status: state.status,
-      rows,
-      files: [...files.values()],
-      made: [...made.values()],
-      context: lastContext,
     });
   }
 }

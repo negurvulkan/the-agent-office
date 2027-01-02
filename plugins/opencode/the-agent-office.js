@@ -41,9 +41,25 @@ export default async function TheAgentOfficePlugin() {
       if (event?.type === 'session.idle') {
         await sendEvents(sid, [{ t: now, e: 'session.state', d: { status: 'idle' } }]);
       } else if (event?.type === 'session.error') {
-        await sendEvents(sid, [{ t: now, e: 'stop', d: { why: 'error', reason: String(event?.properties?.error || 'OpenCode error') } }]);
+        const rawErr = event?.properties?.error;
+        const errMsg = typeof rawErr === 'string'
+          ? rawErr
+          : rawErr?.data?.message || rawErr?.message || rawErr?.name || 'OpenCode error';
+        await sendEvents(sid, [
+          { t: now, e: 'turn.complete', d: { reason: 'error', error: String(errMsg) } },
+          { t: now + 1, e: 'session.state', d: { status: 'idle' } },
+        ]);
       } else if (event?.type === 'permission.updated') {
-        await sendEvents(sid, [{ t: now, e: 'permit', d: { id: `oc_p_${now}`, tool: 'Tool', what: String(event?.properties?.title || 'Permission requested') } }]);
+        const props = event?.properties ?? {};
+        const title = String(props.title || props.type || 'Permission requested');
+        const cmd = props.metadata?.command || (props.type === 'bash' ? title : undefined);
+        const filePath = props.metadata?.filePath || props.metadata?.file_path;
+        const payload = cmd
+          ? { id: `oc_p_${now}`, tool: 'Bash', input: { command: String(cmd), description: title } }
+          : filePath
+            ? { id: `oc_p_${now}`, tool: 'Edit', input: { file_path: String(filePath) } }
+            : { id: `oc_p_${now}`, tool: title, input: {} };
+        await sendEvents(sid, [{ t: now, e: 'permission.ask', d: payload }]);
       }
     },
   };

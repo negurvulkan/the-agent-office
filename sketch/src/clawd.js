@@ -14,6 +14,12 @@ const FRONT = 0.2;                                                        // 坐
 const saw = v => v - Math.floor(v), bump = k => (k > 0 && k < 1 ? 4 * k * (1 - k) : 0);          // 一次起跳的抛物线
 const hashOf = s => { let h = 2166136261; for (const c of String(s)) h = Math.imul(h ^ c.codePointAt(0), 16777619); return h >>> 0; };
 const MODE = { read: 'read', search: 'search', write: 'write', run: 'run', think: 'think', wait: 'wait', permit: 'wait' };
+const ACTIVE_STATES = new Set(['walk', 'queue', 'hand', 'grab', 'hop']);
+const DODGE_F = [1, 0.7, 0.45];
+const V_KEYS = ['lean', 'roll', 'twist', 'ex', 'ey', 'es', 'fwd'];
+const LEG_X = [-0.385, -0.195, 0.195, 0.385];
+const LR_SIGN = [-1, 1];
+const _local = new THREE.Matrix4();
 
 // ---------- 随身小物：坐满以后从背后也认得出谁是谁，每件都和他桌上的东西对得上 ----------
 // 写在身体坐标里（原点在肚皮底下、脸朝 +z）。top 是比头顶高出多少：举着纸的手要让开它。眼睛占 |x| 0.11–0.24、高 0.17–0.38，一律绕开
@@ -27,15 +33,15 @@ function wearables() {
       const u = i / (m * seg), k = Math.min(m - 1, Math.floor(i / seg)), f = i / seg - k, a = pts[k], b = pts[k + 1], o = curve.getPoint(u), d = curve.getTangent(u), q = v().set(lerp(a[3], b[3], f), lerp(a[4], b[4], f), lerp(a[5], b[5], f)); q.addScaledVector(d, -q.dot(d)).normalize(); const s = v().crossVectors(d, q), w = lerp(a[6], b[6], f) / 2;
       rings.push([[-1, 0], [-1, 0.55], [-0.82, 1], [0.82, 1], [1, 0.55], [1, 0]].map(([x, y]) => o.clone().addScaledVector(s, x * w).addScaledVector(q, y * t)));
     }
-    const geo = tris => toCreasedNormals(new THREE.BufferGeometry().setFromPoints(tris), 0.9), cap = (r, back) => { const l = []; for (let j = 1; j < 5; j++) l.push(...(back ? [r[0], r[j + 1], r[j]] : [r[0], r[j], r[j + 1]])); return l; };
+    const geo = tris => { const b = new THREE.BufferGeometry().setFromPoints(tris), g = toCreasedNormals(b, 0.9); if (g !== b) b.dispose(); return g; }, cap = (r, back) => { const l = []; for (let j = 1; j < 5; j++) l.push(...(back ? [r[0], r[j + 1], r[j]] : [r[0], r[j], r[j + 1]])); return l; };
     for (let k = 0; k < m; k++) { const l = []; for (let i = k * seg; i < (k + 1) * seg; i++) for (let j = 0; j < 6; j++) { const a = rings[i][j], b = rings[i][(j + 1) % 6], e = rings[i + 1][(j + 1) % 6], d = rings[i + 1][j]; l.push(a, b, e, a, e, d); } if (!k) l.push(...cap(rings[0], true)); if (k === m - 1) l.push(...cap(rings.at(-1))); out.push(part(geo(l), typeof c === 'function' ? c(Math.min(k, m - 1 - k)) : c)); }
     return out;
   };
   // 从身前翻过头顶到背后：xa 是前面的横坐标，xb 是背后的，贴着圆角走
   const over = (xa, xb, w) => [[xa, T - 0.026, Bz, 0, 0, 1, w], [xa, T - 0.006, Bz - 0.006, 0, 0.7, 0.7, w], [xa, T, Bz - 0.026, 0, 1, 0, w], [xb, T, -Bz + 0.026, 0, 1, 0, w], [xb, T - 0.006, -Bz + 0.006, 0, 0.7, -0.7, w], [xb, T - 0.026, -Bz, 0, 0, -1, w]];
-  const cut = (pts, d, bev) => { const s = new THREE.Shape(pts.map(p => new THREE.Vector2(...p))); return toCreasedNormals(new THREE.ExtrudeGeometry(s, { depth: d - bev * 2, bevelThickness: bev, bevelSize: bev, bevelOffset: -bev, bevelSegments: 2 }), 0.9).translate(0, 0, bev - d / 2); };
-  const leaf = (len, w, c, x, y, z, ry, rz) => { const g = new THREE.SphereGeometry(1, 12, 6), p = g.attributes.position; for (let i = 0; i < p.count; i++) { const a = (p.getX(i) + 1) / 2, s = p.getZ(i) * w * (1.15 - 0.6 * a); p.setXYZ(i, a * len, p.getY(i) * 0.006 - a * a * len * 0.28 + Math.abs(s) * 0.45, s); } return part(put(toCreasedNormals(g, 1.1), x, y, z, 0, ry, rz), c); };
-  const turn = (pts, n = 18) => toCreasedNormals(new THREE.LatheGeometry(pts.map(p => new THREE.Vector2(...p)), n), 0.95);
+  const cut = (pts, d, bev) => { const s = new THREE.Shape(pts.map(p => new THREE.Vector2(...p))), b = new THREE.ExtrudeGeometry(s, { depth: d - bev * 2, bevelThickness: bev, bevelSize: bev, bevelOffset: -bev, bevelSegments: 2 }), g = toCreasedNormals(b, 0.9); if (g !== b) b.dispose(); return g.translate(0, 0, bev - d / 2); };
+  const leaf = (len, w, colLeaf, x, y, z, ry, rz) => { const g = new THREE.SphereGeometry(1, 12, 6), p = g.attributes.position; for (let i = 0; i < p.count; i++) { const a = (p.getX(i) + 1) / 2, s = p.getZ(i) * w * (1.15 - 0.6 * a); p.setXYZ(i, a * len, p.getY(i) * 0.006 - a * a * len * 0.28 + Math.abs(s) * 0.45, s); } const creased = toCreasedNormals(g, 1.1); if (creased !== g) g.dispose(); return part(put(creased, x, y, z, 0, ry, rz), colLeaf); };
+  const turn = (pts, n = 18) => { const b = new THREE.LatheGeometry(pts.map(p => new THREE.Vector2(...p)), n), g = toCreasedNormals(b, 0.95); if (g !== b) b.dispose(); return g; };
   const NAVY = '#3D4A78', cream = '#F3E7D2', roast = '#5E3D30', set = {};
 
   set.plant = { top: 0.05, parts: [part(put(new THREE.CylinderGeometry(0.006, 0.008, 0.045, 7), 0, T + 0.018, -0.03), '#4E9A62'), leaf(0.14, 0.041, LEAF, 0, T + 0.036, -0.03, 0.5, 0.62), leaf(0.1, 0.033, '#8CCB7E', 0, T + 0.036, -0.03, 2.75, 0.5)] };
@@ -61,14 +67,17 @@ function wearables() {
   // 合成一份，外面再套一层翻过来的深色壳：跟身体一样的描边，不用多画一遍
   const col = new THREE.Color(), pos = new THREE.Vector3();
   for (const w of Object.values(set)) {
-    const list = w.parts.map(([g, c]) => { g = g.index ? g.toNonIndexed() : g; for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal') g.deleteAttribute(k); const a = new Float32Array(g.attributes.position.count * 3); col.set(c); for (let i = 0; i < a.length; i += 3) col.toArray(a, i); g.setAttribute('color', new THREE.BufferAttribute(a, 3)); return g; });
+    const list = w.parts.map(([src, c]) => { const g = src.index ? src.toNonIndexed() : src; if (g !== src) src.dispose(); for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal') g.deleteAttribute(k); const a = new Float32Array(g.attributes.position.count * 3); col.set(c); for (let i = 0; i < a.length; i += 3) col.toArray(a, i); g.setAttribute('color', new THREE.BufferAttribute(a, 3)); return g; });
     const shell = list.map(g => {
       const s = g.clone(), p = s.attributes.position, m = s.attributes.normal, a = s.attributes.color, sum = new Map(), key = i => `${Math.round(p.getX(i) * 5e3)},${Math.round(p.getY(i) * 5e3)},${Math.round(p.getZ(i) * 5e3)}`; for (let i = 0; i < p.count; i++) { const k = key(i), v = sum.get(k); pos.fromBufferAttribute(m, i); if (v) v.add(pos); else sum.set(k, pos.clone()); }
       const ks = Array.from({ length: p.count }, (_, i) => key(i)); for (let i = 0; i < p.count; i++) { pos.copy(sum.get(ks[i])).normalize(); p.setXYZ(i, p.getX(i) + pos.x * 0.0042, p.getY(i) + pos.y * 0.0042, p.getZ(i) + pos.z * 0.0042); m.setXYZ(i, -pos.x, -pos.y, -pos.z); }
       for (const q of [p, m]) for (let i = 0; i < q.count; i += 3) for (let k = 0; k < 3; k++) { const x = q.array[i * 3 + 3 + k]; q.array[i * 3 + 3 + k] = q.array[i * 3 + 6 + k]; q.array[i * 3 + 6 + k] = x; }
       for (let i = 0; i < a.array.length; i++) a.array[i] *= 0.36; return s;
     });
-    w.geo = mergeGeometries([...list, ...shell]); delete w.parts;
+    w.geo = mergeGeometries([...list, ...shell]);
+    for (const g of list) g.dispose();
+    for (const g of shell) g.dispose();
+    delete w.parts;
   }
   return set;
 }
@@ -305,25 +314,40 @@ export async function init() {
   const passing = (c, s) => { const back = place(s, 0, -0.55); for (const o of list.values()) if (o !== c && o.state === 'walk' && !(W.t - o.held < 0.2) && near(o, back, 1.5) && o.path.length && (o.path[0].x - o.x) * (back.x - o.x) + (o.path[0].z - o.z) * (back.z - o.z) > 0 && len([o, ...o.path]) > Math.hypot(back.x - o.x, back.z - o.z) + 0.75) return true; return false; };
   const half = (o, nx, nz) => Math.abs(Math.cos(o.yaw) * nx - Math.sin(o.yaw) * nz) * U / 2 + Math.abs(Math.sin(o.yaw) * nx + Math.cos(o.yaw) * nz) * BD / 2;      // 身子往这个方向占多宽（一半）
   const room = (x, z) => seats.reduce((m, s) => Math.min(m, Math.hypot(s.solid.x - x, s.solid.z - z) - s.solid.r), clear(x, z));      // 离家具多远，椅子也算
+  const anyWalkingNear = (c, px, pz, r) => {
+    const r2 = r * r;
+    for (const o of list.values()) {
+      if (o !== c && o.state === 'walk' && (o.x - px) ** 2 + (o.z - pz) ** 2 < r2) return true;
+    }
+    return false;
+  };
   function logic(c, dt) {
     const age = W.t - c.t0, s = seats[c.seat];
     switch (c.state) {
       case 'walk': {
         let v = c.speed || (c.trip ? 2.0 : pace), side = 0, close = 1.7; const nx = c.dz, nz = -c.dx;
         for (const o of list.values()) {                                  // 同路的不踩前面的脚后跟；迎面的、站着的，按两边实际占多宽让开，整个身子错过去了才走回来
-          if (o === c || !['walk', 'queue', 'hand', 'grab', 'hop'].includes(o.state)) continue; const on = o.state === 'walk', at = o.state === 'hop' && o.to !== 'seat' ? o.to : o, ex = at.x + (on ? o.dz * o.off : 0) - c.x, ez = at.z - (on ? o.dx * o.off : 0) - c.z, d = Math.hypot(ex, ez), ahead = ex * c.dx + ez * c.dz; if (d > 1.7) continue;
+          if (o === c || !ACTIVE_STATES.has(o.state)) continue; const on = o.state === 'walk', at = o.state === 'hop' && o.to !== 'seat' ? o.to : o, ex = at.x + (on ? o.dz * o.off : 0) - c.x, ez = at.z - (on ? o.dx * o.off : 0) - c.z, d = Math.hypot(ex, ez), ahead = ex * c.dx + ez * c.dz; if (d > 1.7) continue;
           if (on && o.dx * c.dx + o.dz * c.dz > 0.25) { if (ahead > 0.02) v *= clamp((d - 0.5) / 0.28, 0.08, 1); continue; }
           const q = on && o.path[0]; let gap = half(c, nx, nz) + half(o, nx, nz) + 0.05; const qLat = q ? (q.x - c.x) * nx + (q.z - c.z) * nz : 9; let lat = ex * nx + ez * nz, both = on && !(o.path.length === 1 && near(o, q, 0.7));
           if (q && Math.abs(lat) >= gap && Math.abs(qLat) < gap && (q.x - c.x) * c.dx + (q.z - c.z) * c.dz > 0) { lat = qLat; gap = BD + 0.05; both = false; }      // 他正要拐到我这条道上：先给他让出来
           if (ahead < -0.62 || Math.abs(ahead) >= close || Math.abs(lat) >= gap) continue; close = Math.abs(ahead);
-          const free = s => Math.abs(s) < 0.75 && room(c.x + nx * s, c.z + nz * s) > 0.1 && room(c.x + c.dx * ahead + nx * s, c.z + c.dz * ahead + nz * s) > 0.1, mid = both ? (lat + c.off) / 2 : lat, w = both ? gap / 2 : gap, two = lat - c.off > 0.05 ? [mid - w, mid + w] : [mid + w, mid - w]; side = two.find(free) ?? 0;     // 迎面的各让一半
+          const free = s => Math.abs(s) < 0.75 && room(c.x + nx * s, c.z + nz * s) > 0.1 && room(c.x + c.dx * ahead + nx * s, c.z + c.dz * ahead + nz * s) > 0.1, mid = both ? (lat + c.off) / 2 : lat, w = both ? gap / 2 : gap, a0 = lat - c.off > 0.05 ? mid - w : mid + w, a1 = lat - c.off > 0.05 ? mid + w : mid - w; side = free(a0) ? a0 : free(a1) ? a1 : 0;     // 迎面的各让一半
           if (both && ahead > 0 && c.path.length === 1 && near(c, c.path[0], 0.7)) v *= 0.1;                          // 快到自己位子了，对面正好有人过来：等他先过
           if (!side && !on && ahead > 0) { v *= clamp((ahead - 0.65) / 0.3, o.state === 'queue' ? 0.1 : 0, 1); c.held = W.t; }        // 两边都过不去就等他上了椅子再走
         }
-        for (const o of [W.mods.hero?.root?.position, W.mods.player?.mode === 'walk' ? W.mods.player.me : null]) if (o) { const ex = o.x - c.x, ez = o.z - c.z, ahead = ex * c.dx + ez * c.dz, lat = ex * c.dz - ez * c.dx; if (ahead > 0 && ahead < 1.2 && Math.abs(lat) < 0.45 && Math.abs((o.y ?? 0) - c.y) < 0.6) side = lat > 0 ? -0.4 : 0.4; }
+        const heroPos = W.mods.hero?.root?.position;
+        if (heroPos) { const ex = heroPos.x - c.x, ez = heroPos.z - c.z, ahead = ex * c.dx + ez * c.dz, lat = ex * c.dz - ez * c.dx; if (ahead > 0 && ahead < 1.2 && Math.abs(lat) < 0.45 && Math.abs((heroPos.y ?? 0) - c.y) < 0.6) side = lat > 0 ? -0.4 : 0.4; }
+        const playerPos = W.mods.player?.mode === 'walk' ? W.mods.player.me : null;
+        if (playerPos) { const ex = playerPos.x - c.x, ez = playerPos.z - c.z, ahead = ex * c.dx + ez * c.dz, lat = ex * c.dz - ez * c.dx; if (ahead > 0 && ahead < 1.2 && Math.abs(lat) < 0.45 && Math.abs((playerPos.y ?? 0) - c.y) < 0.6) side = lat > 0 ? -0.4 : 0.4; }
         if (!side) for (const q of seats) if (q !== s) {                   // 隔壁转过椅子来挥手，会占掉半条过道：侧身绕开，道窄就少让一点
           const ex = q.solid.x - c.x, ez = q.solid.z - c.z, ahead = ex * c.dx + ez * c.dz, lat = ex * nx + ez * nz; if (ahead < -0.35 || ahead > 0.9 || Math.abs(lat) >= 0.46) continue;
-          const to = lat > 0 ? lat - 0.5 : lat + 0.5; side = [1, 0.7, 0.45].map(f => to * f).find(w => room(c.x + nx * w, c.z + nz * w) > 0.02 && clear(c.x + nx * w, c.z + nz * w) > 0.1 && ![...list.values()].some(o => o !== c && o.state === 'walk' && near(o, { x: c.x + nx * w, z: c.z + nz * w }, 0.5))) ?? 0; if (side) break;
+          const to = lat > 0 ? lat - 0.5 : lat + 0.5;
+          for (let fi = 0; fi < DODGE_F.length; fi++) {
+            const w = to * DODGE_F[fi], wx = c.x + nx * w, wz = c.z + nz * w;
+            if (room(wx, wz) > 0.02 && clear(wx, wz) > 0.1 && !anyWalkingNear(c, wx, wz, 0.5)) { side = w; break; }
+          }
+          if (side) break;
         }
         if (side && clear(c.x + c.dz * side, c.z - c.dx * side) < 0.1) side = clear(c.x - c.dz * side, c.z + c.dx * side) < 0.13 ? 0 : -side;
         if (c.path.length === 1) side *= clamp(Math.hypot(c.path[0].x - c.x, c.path[0].z - c.z) / 0.5); c.off = damp(c.off, side, close < 1 ? 18 : 11, dt);
@@ -339,7 +363,7 @@ export async function init() {
       case 'hop': if (age >= c.dur) { if (c.to !== 'seat') { c.x = c.to.x; c.z = c.to.z; c.y = c.fy = c.to.y; } c.next(); } break;
       case 'roll': if (age > 0.16 && !c.slid) { c.slid = true; chair(s.i, 0, 0); } if (age > 0.45) screen(c, 'idle'); if (age > 0.7) { c.slid = false; c.next(); } break;
       case 'turn': if (age > 0.42) c.next(); break;
-      case 'hand': { const got = given(c); if (got > 0.65 && (got > 2.15 || ![...list.values()].some(o => o !== c && o.state === 'walk' && near(o, c.spot.by, 1.15)))) c.next(); break; }      // 正好有同事走过来，等他过去再动身
+      case 'hand': { const got = given(c); if (got > 0.65 && (got > 2.15 || !anyWalkingNear(c, c.spot.by.x, c.spot.by.z, 1.15))) c.next(); break; }      // 正好有同事走过来，等他过去再动身
       case 'queue': break;
       case 'sit': seatLogic(c, s); break;
     }
@@ -410,7 +434,7 @@ export async function init() {
     if (blink && p.eyes === 'open') p.eyes = 'flat';
     const since = t - c.land; if (since < 0.6 && calm) { const w = Math.exp(-since * 8) * Math.cos(since * 24) * 0.2; p.sy *= 1 - w; p.sx *= 1 + w * 0.6; }      // 落地回弹
     c.yaw += angDelta(c.yaw, yawTo) * (1 - Math.exp(-rate * dt)); p.yaw = c.yaw;
-    for (const k of ['lean', 'roll', 'twist', 'ex', 'ey', 'es', 'fwd']) v[k] = damp(v[k], p[k], c.state === 'hop' ? 16 : p.rate, dt);
+    for (const k of V_KEYS) v[k] = damp(v[k], p[k], c.state === 'hop' ? 16 : p.rate, dt);
   }
   const sit0 = s => DK.sit(s.i, sit);
 
@@ -472,25 +496,25 @@ export async function init() {
   function emit(c, dt) {
     const v = c.v, close = near(c, W.camera.position, 8.5), y0 = LH * (1 - p.sit), tint = (c.who ?? CREW[c.hash % CREW.length]).tint, wear = WEAR[c.who?.key];
     seatM.compose(P.set(p.x, p.y + p.lift, p.z), Q.setFromEuler(E.set(0, p.yaw, 0)), S.setScalar(1));
-    M.compose(P.set(0, y0, v.fwd), Q.setFromEuler(E.set(v.lean, v.twist, v.roll)), S.set(p.sx, p.sy, p.sx)); bodyM.multiplyMatrices(seatM, M); const local = M.clone();
+    M.compose(P.set(0, y0, v.fwd), Q.setFromEuler(E.set(v.lean, v.twist, v.roll)), S.set(p.sx, p.sy, p.sx)); bodyM.multiplyMatrices(seatM, M); _local.copy(M);
     if (bn < BODIES) { M.makeTranslation(0, BH / 2, 0); body.setMatrixAt(bn++, M2.multiplyMatrices(bodyM, M)); }
     if (wear?.n < 3) { const i = wear.ids[wear.n++]; wearMesh.setMatrixAt(i, M2.copy(bodyM).scale(S.setScalar(lerp(0.88, 1, ease.back(clamp((W.t - c.dressed) / 0.35)))))); wearMesh.setVisibleAt(i, true); }
     // 腿：站着在身子底下，坐下就从坐垫前沿垂下去，一晃一晃
     for (let k = 0; k < 4; k++) {
-      const x = [-0.385, -0.195, 0.195, 0.385][k] * U, a = -(0.22 + Math.sin(W.t * 3.1 + c.ph + k * (k > 1 ? 1.1 : 2.2)) * 0.26 * p.kick) * p.sit, l = LH + 0.008;
+      const x = LEG_X[k] * U, a = -(0.22 + Math.sin(W.t * 3.1 + c.ph + k * (k > 1 ? 1.1 : 2.2)) * 0.26 * p.kick) * p.sit, l = LH + 0.008;
       if (p.sit < 0.5) cube(seatM, ORANGE, x, l / 2 + p.legs[k], 0, HW, l, BD * 0.62); else cube(seatM, ORANGE, x, 0.028 - Math.cos(a) * l / 2, FRONT + 0.028 - Math.sin(a) * l / 2, HW, l, BD * 0.4, a);
     }
     for (let k = 0; k < 2; k++) {
-      const q = p.hand[k], h = c.h[k]; T[k].set(q.x, q.y, q.z); if (q.body) T[k].applyMatrix4(local);
+      const q = p.hand[k], h = c.h[k]; T[k].set(q.x, q.y, q.z); if (q.body) T[k].applyMatrix4(_local);
       const quick = c.state === 'hop' || c.state === 'walk' ? 30 : 17; if (c.fresh !== false) h.x = T[k].x, h.y = T[k].y, h.z = T[k].z, h.r = q.r; else { h.x = damp(h.x, T[k].x, quick, dt); h.y = damp(h.y, T[k].y, quick, dt); h.z = damp(h.z, T[k].z, quick, dt); h.r = damp(h.r, q.r, quick, dt); } h.f = damp(h.f, q.flat, quick, dt);
       T[k].set(h.x, h.y + p.tap[k], h.z); const g = smooth(0, 0.8, h.r);
-      if (g > 0.02) { A.set((k ? 1 : -1) * U * 0.475, BH * 0.46, BD * 0.22).applyMatrix4(local); const t = 0.062 * lerp(0.7, 1, g); if (q.bend > 0.5) { J.set((k ? 1 : -1) * U * 0.62, BH * q.elbow, 0.01).applyMatrix4(local); link(seatM, ORANGE, A, J, t); link(seatM, ORANGE, J, T[k], t * (1 - 0.45 * h.f)); } else link(seatM, ORANGE, A, T[k], t); }
+      if (g > 0.02) { A.set((k ? 1 : -1) * U * 0.475, BH * 0.46, BD * 0.22).applyMatrix4(_local); const t = 0.062 * lerp(0.7, 1, g); if (q.bend > 0.5) { J.set((k ? 1 : -1) * U * 0.62, BH * q.elbow, 0.01).applyMatrix4(_local); link(seatM, ORANGE, A, J, t); link(seatM, ORANGE, J, T[k], t * (1 - 0.45 * h.f)); } else link(seatM, ORANGE, A, T[k], t); }
       cube(seatM, ORANGE, T[k].x, T[k].y, T[k].z, lerp(HW + 0.004, 0.084 + 0.03 * h.f, g), lerp(HH, 0.07 - 0.026 * h.f, g), lerp(BD * 0.72, 0.096 + 0.014 * h.f, g), v.lean * (1 - g), 0, q.rz);
     }
     c.fresh = false;
     // 眼睛：几个像素小方块拼形状
     const ey = BH / 2 + 0.1 * U + v.ey, z = BD / 2 + 0.004, px = 0.062 * U;
-    for (const s of [-1, 1]) {
+    for (const s of LR_SIGN) {
       const x = s * 0.29 * U + v.ex, m = p.eyes === 'wink' ? (s > 0 ? 'open' : 'flat') : p.eyes;
       if (m === 'happy') { cube(bodyM, EYE, x, ey + px * 0.45, z, px * 1.2, px, 0.012); cube(bodyM, EYE, x - px, ey - px * 0.45, z, px, px, 0.012); cube(bodyM, EYE, x + px, ey - px * 0.45, z, px, px, 0.012); }
       else if (m === 'shut') { cube(bodyM, EYE, x + s * px * 0.55, ey + px, z, px * 1.15, px, 0.012); cube(bodyM, EYE, x - s * px * 0.45, ey, z, px * 1.15, px, 0.012); cube(bodyM, EYE, x + s * px * 0.55, ey - px, z, px * 1.15, px, 0.012); }
@@ -521,7 +545,8 @@ export async function init() {
     l.person(tag(c.id), { text, sub, follow: () => c.head, h, lift, near: 15, mark, stripe: mark === 'wait' });
   }
 
-  let spilled = 0;
+  let spilled = 0, prevN = -1, prevBn = -1, prevShN = -1;
+  const _iter = [];
   function update(dt) {
     const t = W.t; if (flock) runCrowd();
     // 有空位就叫队首进来（没做成的优先，好让你看见），其余往前挪
@@ -536,17 +561,40 @@ export async function init() {
     for (const c of list.values()) if (c.state === 'walk') { if (!c.trip) going++; if (near(c, door, 0.95)) want = 1; }
     pace = damp(pace, going >= 5 ? RUSH : 1.9, going >= 5 ? 14 : 2, dt); if (want !== doorOn) { doorOn = want; W.mods.room?.crewDoor?.(want); }
 
-    n = bn = shN = 0; for (const w of wears) w.n = 0;
-    for (const c of [...list.values()]) {
-      logic(c, dt); if (!list.has(c.id)) continue;
-      if (c.state === 'hidden') { caption(c); continue; }
-      figure(c, dt); emit(c, dt);
-      if (!p.sit || c.state === 'hop') { const fy = c.state === 'hop' ? (c.to === 'seat' ? c.from.y : c.to.y) : c.stairs?.to ?? c.fy ?? 0, k = clamp(1 - (p.y + p.lift - fy) * 1.6, 0.3, 1); shade(p.x, fy, p.z, U * 1.4 * k, BD * 2.3 * k, p.yaw); }
-      caption(c);
+    n = bn = shN = 0;
+    if (list.size) {
+      for (const w of wears) w.n = 0;
+      _iter.length = 0;
+      for (const c of list.values()) _iter.push(c);
+      for (let i = 0; i < _iter.length; i++) {
+        const c = _iter[i];
+        logic(c, dt); if (!list.has(c.id)) continue;
+        if (c.state === 'hidden') { caption(c); continue; }
+        figure(c, dt); emit(c, dt);
+        if (!p.sit || c.state === 'hop') { const fy = c.state === 'hop' ? (c.to === 'seat' ? c.from.y : c.to.y) : c.stairs?.to ?? c.fy ?? 0, k = clamp(1 - (p.y + p.lift - fy) * 1.6, 0.3, 1); shade(p.x, fy, p.z, U * 1.4 * k, BD * 2.3 * k, p.yaw); }
+        caption(c);
+      }
+      _iter.length = 0;
+      for (const w of wears) for (let i = w.n; i < 3; i++) wearMesh.setVisibleAt(w.ids[i], false);
+    } else if (prevBn > 0) {
+      for (const w of wears) { w.n = 0; for (let i = 0; i < 3; i++) wearMesh.setVisibleAt(w.ids[i], false); }
     }
-    for (const w of wears) for (let i = w.n; i < 3; i++) wearMesh.setVisibleAt(w.ids[i], false);
-    boxes.count = rims.count = n; boxes.instanceMatrix.needsUpdate = boxes.instanceColor.needsUpdate = true; body.count = bodyRims.count = bn; body.instanceMatrix.needsUpdate = true; shades.count = shN; shades.instanceMatrix.needsUpdate = true;
-    flat.value = numByTime(0.1, 0.08, 0.13);
+    if (n !== prevN || n > 0) {
+      boxes.count = rims.count = n;
+      if (n > 0) boxes.instanceMatrix.needsUpdate = boxes.instanceColor.needsUpdate = true;
+      prevN = n;
+    }
+    if (bn !== prevBn || bn > 0) {
+      body.count = bodyRims.count = bn;
+      if (bn > 0) body.instanceMatrix.needsUpdate = true;
+      prevBn = bn;
+    }
+    if (shN !== prevShN || shN > 0) {
+      shades.count = shN;
+      if (shN > 0) shades.instanceMatrix.needsUpdate = true;
+      prevShN = shN;
+    }
+    if (n > 0 || bn > 0) flat.value = numByTime(0.1, 0.08, 0.13);
   }
   update(0);
   return api;

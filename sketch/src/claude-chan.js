@@ -1140,9 +1140,10 @@ const live = (() => {
   const known = new WeakMap(), BEND = new Vector3(.306, .886, -.3285).normalize();
   function fingers(vrm, side, name) {
     let all = known.get(vrm); if (!all) known.set(vrm, all = {}); const key = side + name; if (all[key]) return all[key]; const A = HANDS[name] ?? HANDS.relax, out = [];
+    const isVrm0 = vrm.meta?.metaVersion === '0';
     for (const f in F) F[f].forEach((p, i) => {
       const n = side + f + p, b = vrm.humanoid.getNormalizedBoneNode(n); if (!b) return; let q;
-      { if (f === 'Thumb') q = i ? new Quaternion().setFromAxisAngle(BEND, A[f][i + 1] * D) : turn(A[f][0], 0, 0).multiply(turn(0, A[f][1], 0)); else { q = turn(0, 0, -A[f][i]); if (!i) q.premultiply(turn(0, A[f][3] ?? 0, 0)); } if (side === 'right') q = flip(q); }
+      { if (f === 'Thumb') q = i ? new Quaternion().setFromAxisAngle(BEND, A[f][i + 1] * D) : turn(A[f][0], 0, 0).multiply(turn(0, A[f][1], 0)); else { q = turn(0, 0, -A[f][i]); if (!i) q.premultiply(turn(0, A[f][3] ?? 0, 0)); } if (side === 'right') q = flip(q); if (isVrm0) q.set(-q.x, q.y, -q.z, q.w); }
       out.push([b, q]);
     });
     return all[key] = out;
@@ -1175,6 +1176,7 @@ const carry_ = (() => {
   // 笔在手里的样子（手掌的坐标：x 朝指尖、y 朝手背、z 朝拇指那侧）：捏在哪一点、笔杆往哪边靠（虎口）、捏的地方离笔尖多远；hub：转起来时绕着哪一点；转起来时笔离指尖多远
   const PEN = { at: [.065, -.0394, .0159], back: [-.379, .576, .249], tip: .035, hub: [.073, -.039, .014], axis: [.8, -.6, 0], out: .027 };
   function carrier(vrm) {
+    const v0 = vrm.meta?.metaVersion === '0' ? -1 : 1;
     const N = n => vrm.humanoid.getNormalizedBoneNode(n), S = {}; for (const s of ['left', 'right']) S[s] = { k: s === 'left' ? 1 : -1, U: N(s + 'UpperArm'), L: N(s + 'LowerArm'), H: N(s + 'Hand'), P: N(s + 'UpperArm').parent, w: 0, p: v(), q: q(), pose: null, pole: 0, elbow: v(), who: null, had: null, hadW: 0, f: 0, up: 0, lp: v(), lq: q(), fp: v(), fq: q() };      // who 这只手这一帧归哪样东西；had、lp、lq 上一帧归谁、手在哪；f、fp、fq 换东西时从哪滑过来、还剩几成；up 抬了多高
     const a = v(), b = v(), c = v(), d = v(), e = v(), el = v(), wr = v(), x = v(), y = v(), z = v(), n = v(), f = v(), m = new Matrix4(), qu = q(), ql = q(), qh = q(), r = q(), pq = q(), t0 = q(), up = v(), out = {}, hold = {}, V = { position: v(), quaternion: q(), scale: { y: 1 } }, B = v(), B1 = v(), bu = v(), bv = v(), bx = v(), bq = q(), hd = v(), UP = new Vector3(0, 1, 0), XX = new Vector3(1, 0, 0), HD = N('head');
     const twist = p => { let t = 2 * Math.atan2(p.x, p.w); if (t > Math.PI) t -= 2 * Math.PI; if (t < -Math.PI) t += 2 * Math.PI; return t; };
@@ -1187,10 +1189,10 @@ const carry_ = (() => {
         const X = a.set(1, 0, 0).applyQuaternion(O.quaternion), V = b.set(0, g.lie ? 0 : 1, g.lie ? 1 : 0).applyQuaternion(O.quaternion), F = c.set(0, g.lie ? 1 : 0, g.lie ? 0 : 1).applyQuaternion(O.quaternion).multiplyScalar(g.face);
         d.copy(X).multiplyScalar(g.to[0] * o.k).addScaledVector(V, g.to[1]).normalize(); o.p.copy(O.position).addScaledVector(X, g.at[0] * o.k).addScaledVector(V, (g.low == null ? g.at[1] : mix(g.low, g.at[1], smooth(.4, 1, k))) * (g.lie ? 1 : O.scale.y)).addScaledVector(F, -g.thick / 2);      // low：刚拿起来时手在下面这里，端稳的过程里顺着边滑上去
         if (g.nod) { n.crossVectors(d, F); d.applyAxisAngle(n, g.nod * RAD); F.applyAxisAngle(n, g.nod * RAD); } if (g.roll) F.applyAxisAngle(d, -g.roll * o.k * RAD);
-        o.p.addScaledVector(d, -(g.edge ?? EDGE) - off).addScaledVector(F, -(g.skin ?? SKIN)); facing(o.k, d, F, o.q); o.pose = g.pose ?? 'pinch';
+        o.p.addScaledVector(d, -(g.edge ?? EDGE) - off).addScaledVector(F, -(g.skin ?? SKIN)); facing(o.k * v0, d, F, o.q); o.pose = g.pose ?? 'pinch';
       } else if (name === 'cup') {                                 // 认杯口朝上的方向和她的正前方；把手偏向哪边，两只手就跟着绕过去一点（最多 skew 度），指尖总是停在把手两边
         up.set(0, 1, 0).applyQuaternion(O.quaternion); f.copy(fwd).addScaledVector(up, -fwd.dot(up)).normalize(); e.set(1, 0, 0).applyQuaternion(O.quaternion); const hx = f.dot(e), hy = d.crossVectors(f, e).dot(up), sk = Math.atan2(hy, hx), lim = CUP.skew * RAD; f.applyAxisAngle(up, clamp(sk, -lim, lim) * smooth(2.4, 1.2, Math.abs(sk))); const X = a.crossVectors(up, f).multiplyScalar(o.k), cs = Math.cos(CUP.turn * RAD), sn = Math.sin(CUP.turn * RAD);
-        d.copy(f).multiplyScalar(cs).addScaledVector(X, sn); n.copy(X).multiplyScalar(-cs).addScaledVector(f, sn); o.p.copy(O.position).addScaledVector(up, CUP.y).addScaledVector(n, -CUP.x - CUP.out * off).addScaledVector(d, CUP.z - CUP.back * off); if (CUP.tilt) d.applyAxisAngle(b.crossVectors(d, up).normalize(), CUP.tilt * RAD); facing(o.k, d, n, o.q); o.pose = 'cup';
+        d.copy(f).multiplyScalar(cs).addScaledVector(X, sn); n.copy(X).multiplyScalar(-cs).addScaledVector(f, sn); o.p.copy(O.position).addScaledVector(up, CUP.y).addScaledVector(n, -CUP.x - CUP.out * off).addScaledVector(d, CUP.z - CUP.back * off); if (CUP.tilt) d.applyAxisAngle(b.crossVectors(d, up).normalize(), CUP.tilt * RAD); facing(o.k * v0, d, n, o.q); o.pose = 'cup';
       } else return; o.w = w; o.who = name;
     }
     // 东西现在在哪。竖着的那几样从台面底下抽出来：先往她怀里退，再翻上来
@@ -1228,7 +1230,7 @@ const carry_ = (() => {
       const cs = Math.min(1, Math.max(-1, (la * la + D * D - lb * lb) / (2 * la * D))); el.copy(a).addScaledVector(d, la * cs).addScaledVector(e, la * Math.sqrt(1 - cs * cs)); wr.copy(a).addScaledVector(d, D);
       qu.premultiply(r.setFromUnitVectors(x.subVectors(b, a).normalize(), y.subVectors(el, a).normalize())); ql.premultiply(r.setFromUnitVectors(x.subVectors(c, b).normalize(), y.subVectors(wr, el).normalize())); qh.copy(o.q);
       ql.multiply(r.setFromAxisAngle(x.set(1, 0, 0), (twist(t0.copy(ql).invert().multiply(qh)) - tw0) * .5));      // 手腕多拧的那点，前臂分走一半
-      if (o.w < .95) { t0.copy(ql).invert().multiply(qh); x.set(o.k, 0, 0).applyQuaternion(t0); const w0 = Math.acos(clamp(x.x * o.k, -1, 1)); if (w0 > 1.13) qh.copy(ql).multiply(r.setFromAxisAngle(y.set(0, -o.k * x.z, o.k * x.y).normalize(), (1.13 + .23 * (1 - Math.exp((1.13 - w0) / .23)) - w0) * (1 - smooth(.6, .95, o.w)))).multiply(t0); }      // 刚要拿、刚松手的半路，手的朝向一半归东西、一半归新动作，会拧成对折：手腕最多弯到 78 度
+      if (o.w < .95) { t0.copy(ql).invert().multiply(qh); x.set(o.k * v0, 0, 0).applyQuaternion(t0); const w0 = Math.acos(clamp(x.x * o.k * v0, -1, 1)); if (w0 > 1.13) qh.copy(ql).multiply(r.setFromAxisAngle(y.set(0, -o.k * v0 * x.z, o.k * v0 * x.y).normalize(), (1.13 + .23 * (1 - Math.exp((1.13 - w0) / .23)) - w0) * (1 - smooth(.6, .95, o.w)))).multiply(t0); }      // 刚要拿、刚松手的半路，手的朝向一半归东西、一半归新动作，会拧成对折：手腕最多弯到 78 度
       o.P.getWorldQuaternion(pq); o.U.quaternion.copy(pq.invert()).multiply(qu); o.L.quaternion.copy(qu.invert()).multiply(ql); o.H.quaternion.copy(ql.invert()).multiply(qh); o.U.updateWorldMatrix(false, true);
     }
     return {
